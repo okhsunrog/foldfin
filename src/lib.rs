@@ -41,6 +41,7 @@ pub mod server;
 #[cfg(feature = "client")]
 pub mod session;
 pub mod stats;
+pub mod transport;
 pub mod vpn;
 #[cfg(any(feature = "server", test))]
 use std::net::IpAddr;

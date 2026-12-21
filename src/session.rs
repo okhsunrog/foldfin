@@ -9,7 +9,10 @@ use crate::{
 };
 use std::{
     io,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Context, Poll},
     time::Instant,
 };
@@ -126,6 +129,7 @@ pub struct Session {
     events: watch::Sender<Event>,
     started: Instant,
     completed_mtu_drops: u64,
+    confirmed_carriers: Arc<AtomicU64>,
     completed_tx: u64,
     completed_rx: u64,
     cleanup_error: Option<Error>,
@@ -143,6 +147,7 @@ impl Session {
             events,
             started: Instant::now(),
             completed_mtu_drops: 0,
+            confirmed_carriers: Arc::new(AtomicU64::default()),
             completed_tx: 0,
             completed_rx: 0,
             cleanup_error: None,
@@ -153,6 +158,13 @@ impl Session {
     }
     pub fn snapshot(&self) -> Event {
         self.events.borrow().clone()
+    }
+    /// Confirmed replacement carriers. Excludes the initial attachment, failed
+    /// attempts and configuration refreshes on the same carrier.
+    pub fn reconnects(&self) -> u64 {
+        self.confirmed_carriers
+            .load(Ordering::Relaxed)
+            .saturating_sub(1)
     }
     pub fn stats(&self) -> TrafficStats {
         let current = self.tunnel.as_ref().map(VpnTunnel::stats);
@@ -206,11 +218,17 @@ impl Session {
         let tunnel = prepared.start(PacketDevice::new(Reader(device.clone()), Writer(device)));
         let mut state = tunnel.subscribe();
         let events = self.events.clone();
+        let confirmed = self.confirmed_carriers.clone();
         self.monitor = Some(tokio::spawn(async move {
+            let mut counted = false;
             loop {
                 let snapshot = state.borrow_and_update().clone();
                 match snapshot {
                     SessionState::Running => {
+                        if !counted {
+                            confirmed.fetch_add(1, Ordering::Relaxed);
+                            counted = true;
+                        }
                         events.send_replace(Event::Running);
                     }
                     SessionState::AwaitingConfiguration => {

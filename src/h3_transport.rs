@@ -1,6 +1,7 @@
 //! HTTP/3 carrier. All sockets are prepared by the host before ownership transfers.
 //! The experimental h3/Quinn types stay private to this module.
 use crate::error::{Error, Result};
+use crate::transport::{Congestion, TransportConfig};
 use bytes::{Buf, Bytes};
 use h3::ConnectionState;
 use std::{
@@ -29,10 +30,13 @@ fn protocol(error: impl std::error::Error + Send + Sync + 'static) -> Error {
     Error::Protocol(anyhow::Error::new(error))
 }
 
-fn transport() -> Arc<quinn::TransportConfig> {
+fn transport(policy: &TransportConfig) -> Arc<quinn::TransportConfig> {
     let mut config = quinn::TransportConfig::default();
     config.datagram_receive_buffer_size(Some(QUEUE_BYTES));
-    config.datagram_send_buffer_size(QUEUE_BYTES);
+    config.datagram_send_buffer_size(policy.queue.datagram_bytes());
+    if policy.congestion == Congestion::Bbr {
+        config.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    }
     config.max_concurrent_bidi_streams(64_u32.into());
     config.keep_alive_interval(Some(std::time::Duration::from_secs(15)));
     config.max_idle_timeout(Some(std::time::Duration::from_secs(45).try_into().unwrap()));
@@ -44,12 +48,19 @@ pub struct Listener {
     endpoint: quinn::Endpoint,
 }
 impl Listener {
-    pub fn new(socket: UdpSocket, mut tls: rustls::ServerConfig) -> Result<Self> {
+    pub fn new(socket: UdpSocket, tls: rustls::ServerConfig) -> Result<Self> {
+        Self::with_config(socket, tls, &TransportConfig::default())
+    }
+    pub fn with_config(
+        socket: UdpSocket,
+        mut tls: rustls::ServerConfig,
+        policy: &TransportConfig,
+    ) -> Result<Self> {
         tls.alpn_protocols = vec![b"h3".to_vec()];
         tls.max_early_data_size = 0;
         let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(protocol)?;
         let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-        config.transport_config(transport());
+        config.transport_config(transport(policy));
         let endpoint = quinn::Endpoint::new(
             Default::default(),
             Some(config),
@@ -163,6 +174,22 @@ impl Client {
         server_name: &str,
         additional_ca_pem: Option<&[u8]>,
     ) -> Result<Self> {
+        Self::connect_with_config(
+            socket,
+            remote,
+            server_name,
+            additional_ca_pem,
+            &TransportConfig::default(),
+        )
+        .await
+    }
+    pub async fn connect_with_config(
+        socket: UdpSocket,
+        remote: SocketAddr,
+        server_name: &str,
+        additional_ca_pem: Option<&[u8]>,
+        policy: &TransportConfig,
+    ) -> Result<Self> {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         if let Some(pem) = additional_ca_pem {
@@ -181,7 +208,7 @@ impl Client {
         tls.enable_early_data = false;
         let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(protocol)?;
         let mut config = quinn::ClientConfig::new(Arc::new(crypto));
-        config.transport_config(transport());
+        config.transport_config(transport(policy));
         let mut endpoint = quinn::Endpoint::new(
             Default::default(),
             None,
@@ -212,8 +239,9 @@ impl Client {
             .build(h3_quinn::Connection::new(connection.clone()))
             .await
             .map_err(protocol)?;
+        let mut monitor = policy.quic_monitor(Datagrams(connection.clone()));
         let driver = tokio::spawn(async move {
-            driver.wait_idle().await;
+            tokio::select! { _ = driver.wait_idle() => {}, _ = monitor.run() => unreachable!() }
         });
         Ok(Self {
             endpoint,
@@ -292,6 +320,37 @@ fn encode_datagram(stream: u64, context: u8, payload: &[u8]) -> Result<Bytes> {
 #[derive(Clone)]
 pub struct Datagrams(quinn::Connection);
 impl Datagrams {
+    pub(crate) fn send_buffer_space(&self) -> usize {
+        self.0.datagram_send_buffer_space()
+    }
+    pub(crate) fn snapshot(
+        &self,
+        connection: u64,
+        congestion: Congestion,
+        empty_space: usize,
+    ) -> crate::transport::TransportStats {
+        use crate::transport::{TransportDetail, TransportStats};
+        let stats = self.0.stats();
+        let path = stats.path;
+        TransportStats {
+            connection,
+            rtt_us: path.rtt.as_micros() as u64,
+            min_rtt_us: path.min_rtt.as_micros() as u64,
+            cwnd_bytes: path.cwnd,
+            path_mtu: path.current_mtu.into(),
+            queued_bytes: empty_space.saturating_sub(self.0.datagram_send_buffer_space()) as u64,
+            tx_bytes: stats.udp_tx.bytes,
+            rx_bytes: stats.udp_rx.bytes,
+            queue: Default::default(),
+            detail: TransportDetail::H3 {
+                congestion,
+                lost_packets: path.lost_packets,
+                sent_packets: path.sent_packets,
+                congestion_events: path.congestion_events,
+                black_holes: path.black_holes_detected,
+            },
+        }
+    }
     pub async fn closed(&self) {
         self.0.closed().await;
     }

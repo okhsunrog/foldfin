@@ -522,6 +522,7 @@ async fn session_retains_packet_device_across_loss_failed_recovery_and_new_carri
         .await
         .unwrap();
         assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(session.reconnects(), attempt);
         assert!(session.probe_carrier().await.is_err());
         fixture.stop().await;
         // A server without VPN capability rejects negotiation; the device remains owned.
@@ -531,6 +532,7 @@ async fn session_retains_packet_device_across_loss_failed_recovery_and_new_carri
         assert!(matches!(session.snapshot(), Event::CarrierLost { .. }));
         rejected.stop().await;
     }
+    assert_eq!(session.reconnects(), 2);
     assert_eq!(session.stats().tx_bytes, 84);
     session.stop().await.unwrap();
     session.stop().await.unwrap();
@@ -1266,4 +1268,102 @@ async fn h3_probe_detects_partial_udp_loss_after_connect() {
     fixture.stop().await;
     relay.abort();
     let _ = relay.await;
+}
+
+#[cfg(any(
+    feature = "h3",
+    all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+))]
+#[tokio::test]
+async fn carrier_telemetry_reports_live_data_and_stops_with_the_driver() {
+    use foldfin::transport::{QueuePolicy, TransportConfig, TransportDetail};
+    let roles = [
+        #[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))]
+        false,
+        #[cfg(feature = "h3")]
+        true,
+    ];
+    for h3 in roles {
+        let fixture = Fixture::new_with_transport(None, h3).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let policy = TransportConfig {
+            queue: QueuePolicy::Responsive,
+            #[cfg(feature = "h3")]
+            congestion: foldfin::transport::Congestion::Bbr,
+            vpn_rate_mbps: None,
+            on_sample: Some(Arc::new(move |sample| {
+                let _ = tx.send(sample);
+            })),
+        };
+        let config = ClientConfig {
+            authority: "localhost:8443".into(),
+            server_name: "localhost".into(),
+            credential: Credential::bearer(TOKEN).unwrap(),
+            additional_ca_pem: Some(fixture.certificate.clone()),
+        };
+        let carrier: foldfin::session::Carrier = if h3 {
+            #[cfg(feature = "h3")]
+            {
+                foldfin::h3_client::Client::connect_over_with_config(
+                    config,
+                    std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+                    fixture.address,
+                    policy,
+                )
+                .await
+                .unwrap()
+                .into()
+            }
+            #[cfg(not(feature = "h3"))]
+            unreachable!()
+        } else {
+            Client::connect_over_with_config(
+                config,
+                TcpStream::connect(fixture.address).await.unwrap(),
+                policy,
+            )
+            .await
+            .unwrap()
+            .into()
+        };
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut flow = carrier
+            .open_tcp(&l.local_addr().unwrap().to_string())
+            .await
+            .unwrap();
+        let (mut upstream, _) = l.accept().await.unwrap();
+        flow.write_all(&[17; 8192]).await.unwrap();
+        flow.flush().await.unwrap();
+        upstream.read_exact(&mut [0; 8192]).await.unwrap();
+        let sample = timeout(Duration::from_secs(3), async {
+            loop {
+                let sample = rx.recv().await.unwrap();
+                if sample.tx_bytes >= 8192 {
+                    break sample;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(sample.cwnd_bytes > 0 && sample.path_mtu > 0);
+        assert_eq!(sample.queued_bytes, 0);
+        match sample.detail {
+            TransportDetail::H2 { .. } => assert!(!h3),
+            #[cfg(feature = "h3")]
+            TransportDetail::H3 {
+                congestion,
+                sent_packets,
+                ..
+            } => {
+                assert!(h3 && sent_packets > 0);
+                assert_eq!(congestion, foldfin::transport::Congestion::Bbr);
+            }
+        }
+        drop(flow);
+        carrier.stop().await.unwrap();
+        // Even a retained client clone cannot keep the callback or TCP fd alive.
+        assert!(rx.is_closed());
+        drop(carrier);
+        fixture.stop().await;
+    }
 }

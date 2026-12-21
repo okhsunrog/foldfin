@@ -90,12 +90,17 @@ def main():
     parser.add_argument('--output', type=pathlib.Path, help='Retain logs and packet metadata, without TLS keys')
     parser.add_argument('--routed', action='store_true', help='Add a third node behind the server')
     parser.add_argument('--h3', action='store_true', help='Use HTTP/3 datagrams and an inner MTU of 1280')
+    parser.add_argument('--quic-cc', choices=['cubic', 'bbr'])
+    parser.add_argument('--queue', choices=['throughput', 'responsive', 'fair'])
+    parser.add_argument('--vpn-rate-mbps', type=int)
     parser.add_argument('--worker', choices=['echo', 'probe'])
     parser.add_argument('--address')
     parser.add_argument('--expect-source')
     args = parser.parse_args()
     if args.worker:
         worker(args.worker, args.address, args.expect_source); return
+    if args.quic_cc and not args.h3:
+        parser.error('--quic-cc requires --h3')
     if args.binary:
         args.binary = args.binary.resolve(strict=True)
     if args.output:
@@ -121,8 +126,12 @@ def main():
     def run(ns, *cmd):
         return subprocess.run(ns_cmd(ns, *cmd), check=True, env=env, timeout=45)
     def launch(ns, log, *cmd, environment=None):
-        if args.h3 and cmd[0] in [binaries/'server', binaries/'client']:
-            cmd = (*cmd, *(['--h3'] if cmd[0] == binaries/'server' else ['--transport', 'h3']))
+        if cmd[0] in [binaries/'server', binaries/'client']:
+            if args.h3:
+                cmd = (*cmd, *(['--h3'] if cmd[0] == binaries/'server' else ['--transport', 'h3']))
+            if args.quic_cc: cmd = (*cmd, '--quic-cc', args.quic_cc)
+            if args.queue: cmd = (*cmd, '--queue', args.queue)
+            if args.vpn_rate_mbps is not None: cmd = (*cmd, '--vpn-rate-mbps', args.vpn_rate_mbps)
         if args.binary and cmd[0] in [binaries/'server', binaries/'client']:
             cmd = (args.binary, pathlib.Path(cmd[0]).name, *cmd[1:])
         process = subprocess.Popen(ns_cmd(ns, *cmd), env=environment or env, stdout=log, stderr=log)

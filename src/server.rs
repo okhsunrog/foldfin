@@ -47,7 +47,10 @@ struct Inner {
 }
 
 #[derive(Clone)]
-pub struct Server(Arc<Inner>);
+pub struct Server {
+    inner: Arc<Inner>,
+    transport: crate::transport::TransportConfig,
+}
 
 impl Server {
     pub fn new(config: ServerConfig) -> crate::error::Result<Self> {
@@ -88,22 +91,30 @@ impl Server {
                 "server TLS must advertise h2".into(),
             ));
         }
-        Ok(Self(Arc::new(Inner {
-            acceptor: TlsAcceptor::from(tls.clone()),
-            #[cfg(feature = "h3")]
-            tls,
-            authorizer,
-            connections: Arc::new(Semaphore::new(crate::h2_window::CONNECTIONS)),
-            flows: Arc::new(Semaphore::new(256)),
-            counters: Arc::new(Counters::default()),
-            receive_budget: crate::h2_window::ReceiveBudget::new(),
-            sessions: crate::admission::Registry::default(),
-        })))
+        Ok(Self {
+            inner: Arc::new(Inner {
+                acceptor: TlsAcceptor::from(tls.clone()),
+                #[cfg(feature = "h3")]
+                tls,
+                authorizer,
+                connections: Arc::new(Semaphore::new(crate::h2_window::CONNECTIONS)),
+                flows: Arc::new(Semaphore::new(256)),
+                counters: Arc::new(Counters::default()),
+                receive_budget: crate::h2_window::ReceiveBudget::new(),
+                sessions: crate::admission::Registry::default(),
+            }),
+            transport: Default::default(),
+        })
+    }
+    /// Configure new carriers, preserving the shared admission registry.
+    pub fn with_transport_config(mut self, policy: crate::transport::TransportConfig) -> Self {
+        self.transport = policy;
+        self
     }
 
     /// IP payload stats aggregated over VPN sessions. Proxy traffic is not included yet.
     pub fn vpn_stats(&self) -> TrafficStats {
-        self.0.counters.snapshot()
+        self.inner.counters.snapshot()
     }
 
     /// Returns only after all connection tasks and their upstream flows are gone.
@@ -125,7 +136,7 @@ impl Server {
                 }
                 accepted = listener.accept() => {
                     let (tcp, _) = match accepted { Ok(tcp) => tcp, Err(e) => break Err(e.into()) };
-                    let Ok(permit) = self.0.connections.clone().try_acquire_owned() else { continue; };
+                    let Ok(permit) = self.inner.connections.clone().try_acquire_owned() else { continue; };
                     let server = self.clone();
                     let cancellation = cancellation.clone();
                     tasks.spawn(async move { let _permit = permit;
@@ -144,12 +155,15 @@ impl Server {
         tcp: TcpStream,
         mut cancellation: watch::Receiver<bool>,
     ) -> Result<()> {
-        tcp.set_nodelay(true)?;
+        self.transport.prepare_tcp(&tcp)?;
+        let mut config = self.transport.clone();
+        let outbound = crate::transport::PacketPolicy::new(&mut config);
+        let mut monitor = config.tcp_monitor(&tcp);
         if *cancellation.borrow() {
             return Ok(());
         }
         let setup = async {
-            let tls = timeout(crate::DEADLINE, self.0.acceptor.accept(tcp)).await??;
+            let tls = timeout(crate::DEADLINE, self.inner.acceptor.accept(tcp)).await??;
             let mut builder = h2::server::Builder::new();
             builder
                 .initial_window_size(crate::h2_window::RECEIVE_WINDOW)
@@ -157,6 +171,9 @@ impl Server {
                 .max_concurrent_streams(64)
                 .max_header_list_size(8192)
                 .enable_connect_protocol();
+            if self.transport.queue != crate::transport::QueuePolicy::Throughput {
+                builder.max_send_buffer_size(64 * 1024);
+            }
             Ok::<_, anyhow::Error>(
                 timeout(crate::DEADLINE, builder.handshake::<_, Bytes>(tls)).await??,
             )
@@ -168,12 +185,15 @@ impl Server {
             _ = cancellation.changed() => return Ok(()),
         };
         let authorized = Arc::new(tokio::sync::Notify::new());
-        let budget = &self.0.receive_budget;
+        let budget = &self.inner.receive_budget;
+        let sampling = monitor.run();
+        tokio::pin!(sampling);
         let mut upgrade = std::pin::pin!(budget.upgrade(0, &authorized));
         let mut tasks = JoinSet::new();
         let result = loop {
             let request = tokio::select! {
                 _ = cancellation.changed() => break Ok(()),
+                _ = &mut sampling => unreachable!(),
                 (permit, window) = &mut upgrade => {
                     credit.push(permit);
                     connection.set_target_window_size(window);
@@ -190,7 +210,7 @@ impl Server {
                 Ok(request) => request,
                 Err(e) => break Err(e.into()),
             };
-            let Ok(permit) = self.0.flows.clone().try_acquire_owned() else {
+            let Ok(permit) = self.inner.flows.clone().try_acquire_owned() else {
                 if let Err(e) =
                     response.send_response(Response::builder().status(503).body(())?, true)
                 {
@@ -198,8 +218,9 @@ impl Server {
                 }
                 continue;
             };
-            let inner = self.0.clone();
+            let inner = self.inner.clone();
             let authorized = authorized.clone();
+            let policy = outbound.clone();
             tasks.spawn(async move {
                 let _permit = permit;
                 if let Err(error) = serve_authorized(
@@ -209,6 +230,7 @@ impl Server {
                     inner.counters.clone(),
                     inner.sessions.clone(),
                     authorized,
+                    policy,
                 )
                 .await
                 {
@@ -229,6 +251,7 @@ async fn serve_authorized(
     counters: Arc<crate::stats::Counters>,
     sessions: crate::admission::Registry,
     authorized: Arc<tokio::sync::Notify>,
+    policy: crate::transport::PacketPolicy,
 ) -> Result<()> {
     let protocol = req
         .extensions()
@@ -275,7 +298,7 @@ async fn serve_authorized(
         return Ok(());
     }
     authorized.notify_one();
-    serve_granted(req, reply, grant, counters, sessions).await
+    serve_granted(req, reply, grant, counters, sessions, policy).await
 }
 
 async fn serve_granted(
@@ -284,6 +307,7 @@ async fn serve_granted(
     mut grant: AccessGrant,
     counters: Arc<crate::stats::Counters>,
     sessions: crate::admission::Registry,
+    policy: crate::transport::PacketPolicy,
 ) -> Result<()> {
     if req.extensions().get::<h2::ext::Protocol>().is_some() {
         let Some(config) = grant.vpn.clone() else {
@@ -349,7 +373,7 @@ async fn serve_granted(
         return tokio::select! {
             biased;
             _ = grant.cancelled() => Ok(()),
-            result = crate::vpn::bridge(tun, &config.policy, req.into_body(), output, counters, None) => result,
+            result = crate::vpn::bridge(tun, &config.policy, req.into_body(), output, counters, None, &policy) => result,
         };
     }
     if !grant.proxy {
@@ -390,7 +414,11 @@ impl Server {
         socket: std::net::UdpSocket,
         shutdown: impl std::future::Future<Output = ()>,
     ) -> crate::error::Result<()> {
-        let listener = crate::h3_transport::Listener::new(socket, (*self.0.tls).clone())?;
+        let listener = crate::h3_transport::Listener::with_config(
+            socket,
+            (*self.inner.tls).clone(),
+            &self.transport,
+        )?;
         let (cancel, stopped) = watch::channel(false);
         let mut peers = JoinSet::new();
         tokio::pin!(shutdown);
@@ -400,7 +428,7 @@ impl Server {
                 _ = peers.join_next(), if !peers.is_empty() => (),
                 incoming = listener.accept() => {
                     let incoming = match incoming { Ok(Some(incoming)) => incoming, Ok(None) => break Ok(()), Err(error) => break Err(error) };
-                    let Ok(permit) = self.0.connections.clone().try_acquire_owned() else { continue; };
+                    let Ok(permit) = self.inner.connections.clone().try_acquire_owned() else { continue; };
                     let server = self.clone();
                     let stopped = stopped.clone();
                     peers.spawn(async move { let _permit = permit; server.serve_h3_peer(incoming, stopped).await });
@@ -421,6 +449,11 @@ impl Server {
             _ = stopped.changed() => return Ok(()),
             connection = incoming.handshake() => connection?,
         };
+        let mut config = self.transport.clone();
+        let outbound = crate::transport::PacketPolicy::new(&mut config);
+        let mut monitor = config.quic_monitor(connection.datagrams());
+        let sampling = monitor.run();
+        tokio::pin!(sampling);
         let packets = Arc::new(tokio::sync::Mutex::new(crate::h3_packets::Hub::new(
             connection.datagrams(),
         )));
@@ -428,15 +461,17 @@ impl Server {
         let result = loop {
             tokio::select! {
                 _ = stopped.changed() => break Ok(()),
+                _ = &mut sampling => unreachable!(),
                 _ = tasks.join_next(), if !tasks.is_empty() => (),
                 request = connection.accept() => {
                     let request = match request { Ok(Some(request)) => request, Ok(None) => break Ok(()), Err(error) => break Err(error) };
-                    let Ok(permit) = self.0.flows.clone().try_acquire_owned() else { continue; };
+                    let Ok(permit) = self.inner.flows.clone().try_acquire_owned() else { continue; };
                     let server = self.clone();
                     let packets = packets.clone();
+                    let policy = outbound.clone();
                     tasks.spawn(async move {
                         let _permit = permit;
-                        if let Err(error) = server.serve_h3_request(request, packets).await { tracing::debug!(%error, "H3 stream failed"); }
+                        if let Err(error) = server.serve_h3_request(request, packets, policy).await { tracing::debug!(%error, "H3 stream failed"); }
                     });
                 }
             }
@@ -450,6 +485,7 @@ impl Server {
         &self,
         pending: crate::h3_transport::PendingRequest,
         packets: Arc<tokio::sync::Mutex<crate::h3_packets::Hub>>,
+        policy: crate::transport::PacketPolicy,
     ) -> Result<()> {
         use crate::h3_transport::ConnectProtocol;
         let (request, extension, mut stream) = pending.resolve().await?;
@@ -475,7 +511,7 @@ impl Server {
         let grant = if let Some(header) = request.headers().get("authorization") {
             timeout(
                 crate::DEADLINE,
-                self.0
+                self.inner
                     .authorizer
                     .authorize(AccessRequest::new(mode, header.clone())),
             )
@@ -509,7 +545,10 @@ impl Server {
                 stream.finish().await?;
                 return Ok(());
             }
-            let prepared = grant.peer.clone().map(|peer| self.0.sessions.prepare(peer));
+            let prepared = grant
+                .peer
+                .clone()
+                .map(|peer| self.inner.sessions.prepare(peer));
             let mut slot = if prepared.is_none() {
                 match grant.vpn_slots.clone().try_acquire_owned() {
                     Ok(slot) => Some(slot),
@@ -563,7 +602,7 @@ impl Server {
             return tokio::select! {
                 biased;
                 _ = grant.cancelled() => Ok(()),
-                result = crate::vpn::bridge_h3(device, &config.policy, stream, channel, self.0.counters.clone(), None) => result,
+                result = crate::vpn::bridge_h3(device, &config.policy, stream, channel, self.inner.counters.clone(), None, &policy) => result,
             };
         }
         if !grant.proxy {
@@ -651,6 +690,7 @@ mod admission_tests {
                 Arc::new(Counters::default()),
                 crate::admission::Registry::default(),
                 Arc::new(tokio::sync::Notify::new()),
+                Default::default(),
             );
             tokio::pin!(serve);
             tokio::select! {

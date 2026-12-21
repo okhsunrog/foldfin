@@ -1,0 +1,374 @@
+//! Per-carrier transport choices and opt-in measurements. No addresses,
+//! credentials or packet contents enter the observer.
+use std::{num::NonZeroU32, sync::Arc};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
+pub enum QueuePolicy {
+    #[default]
+    Throughput,
+    Responsive,
+    /// Bound delay from competing inner VPN flows with a per-flow packet scheduler.
+    Fair,
+}
+
+#[cfg(feature = "h3")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "cli",
+    derive(clap::ValueEnum, serde::Serialize),
+    serde(rename_all = "lowercase")
+)]
+pub enum Congestion {
+    #[default]
+    Cubic,
+    /// Quinn's experimental BBR implementation.
+    Bbr,
+}
+
+#[derive(Clone, Default)]
+pub struct TransportConfig {
+    pub queue: QueuePolicy,
+    #[cfg(feature = "h3")]
+    pub congestion: Congestion,
+    /// Optional outbound CONNECT-IP pacing per tunnel in decimal Mbit/s.
+    pub vpn_rate_mbps: Option<NonZeroU32>,
+    /// Called on the connection task every 500 ms. Must be nonblocking.
+    pub on_sample: Option<Arc<dyn Fn(TransportStats) + Send + Sync>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "cli", derive(serde::Serialize))]
+pub struct TransportStats {
+    /// Process-local connection identifier.
+    pub connection: u64,
+    pub rtt_us: u64,
+    pub min_rtt_us: u64,
+    pub cwnd_bytes: u64,
+    /// IP PMTU for TCP, maximum UDP payload for QUIC.
+    pub path_mtu: u32,
+    /// TCP bytes not yet sent or bytes in Quinn's outgoing DATAGRAM queue.
+    pub queued_bytes: u64,
+    /// TCP data bytes including retransmits or UDP payload bytes.
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    #[cfg_attr(feature = "cli", serde(flatten))]
+    pub detail: TransportDetail,
+    pub queue: QueueStats,
+}
+
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(
+    feature = "cli",
+    derive(serde::Serialize),
+    serde(tag = "transport", rename_all = "lowercase")
+)]
+pub enum TransportDetail {
+    H2 {
+        rtt_var_us: u32,
+        retransmissions: u32,
+        unacked_segments: u32,
+    },
+    #[cfg(feature = "h3")]
+    H3 {
+        congestion: Congestion,
+        lost_packets: u64,
+        sent_packets: u64,
+        congestion_events: u64,
+        black_holes: u64,
+    },
+}
+
+#[cfg(any(feature = "client", feature = "server", feature = "h3"))]
+mod runtime {
+    use super::*;
+
+    #[cfg(any(feature = "client", feature = "server"))]
+    use tokio::net::TcpStream;
+
+    impl TransportConfig {
+        #[cfg(any(feature = "client", feature = "server"))]
+        pub(crate) fn prepare_tcp(&self, tcp: &TcpStream) -> std::io::Result<()> {
+            tcp.set_nodelay(true)?;
+            #[cfg(target_os = "linux")]
+            if self.queue != QueuePolicy::Throughput {
+                use std::os::fd::AsRawFd;
+                let lowat = 64 * 1024u32;
+                // SAFETY: the socket and integer are live throughout setsockopt.
+                let rc = unsafe {
+                    libc::setsockopt(
+                        tcp.as_raw_fd(),
+                        libc::IPPROTO_TCP,
+                        libc::TCP_NOTSENT_LOWAT,
+                        (&lowat as *const u32).cast(),
+                        size_of_val(&lowat) as _,
+                    )
+                };
+                if rc < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        }
+
+        #[cfg(any(feature = "client", feature = "server"))]
+        pub(crate) fn tcp_monitor(&self, tcp: &TcpStream) -> Monitor {
+            #[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))]
+            if let Some(callback) = self.on_sample.clone() {
+                use std::os::fd::AsFd;
+                match tcp.as_fd().try_clone_to_owned() {
+                    Ok(fd) => return Monitor::new(callback, move |id| tcp_info(&fd, id)),
+                    Err(error) => tracing::warn!(%error, "TCP statistics unavailable"),
+                }
+            }
+            let _ = tcp;
+            Monitor::default()
+        }
+
+        #[cfg(feature = "h3")]
+        pub(crate) fn quic_monitor(&self, dgrams: crate::h3_transport::Datagrams) -> Monitor {
+            let Some(callback) = self.on_sample.clone() else {
+                return Monitor::default();
+            };
+            let congestion = self.congestion;
+            // Sample before the first application datagram. Quinn reserves metadata
+            // even for an empty queue, so the configured byte limit is too large.
+            let limit = dgrams.send_buffer_space();
+            Monitor::new(callback, move |id| {
+                Some(dgrams.snapshot(id, congestion, limit))
+            })
+        }
+    }
+
+    // The timer and any duplicate FD live only as long as the carrier driver.
+    // Disabling telemetry does not duplicate sockets or schedule timers.
+    #[derive(Default)]
+    pub(crate) struct Monitor(Option<(tokio::time::Interval, Box<dyn Fn() + Send + Sync>)>);
+    impl Monitor {
+        #[cfg(any(
+            feature = "h3",
+            all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+        ))]
+        fn new(
+            callback: Arc<dyn Fn(TransportStats) + Send + Sync>,
+            sample: impl Fn(u64) -> Option<TransportStats> + Send + Sync + 'static,
+        ) -> Self {
+            use std::{
+                sync::atomic::{AtomicU64, Ordering},
+                time::Duration,
+            };
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let mut interval = tokio::time::interval(Duration::from_millis(500));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            Self(Some((
+                interval,
+                Box::new(move || {
+                    if let Some(stats) = sample(id) {
+                        callback(stats)
+                    }
+                }),
+            )))
+        }
+        pub(crate) async fn run(&mut self) {
+            if let Some((timer, sample)) = &mut self.0 {
+                loop {
+                    timer.tick().await;
+                    sample();
+                }
+            }
+            std::future::pending().await
+        }
+    }
+
+    #[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))]
+    #[cfg(any(feature = "client", feature = "server"))]
+    fn tcp_info(fd: &std::os::fd::OwnedFd, connection: u64) -> Option<TransportStats> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: tcp_info is a plain C integer record. Zero the unused tail
+        // and check the returned length before accessing optional kernel fields.
+        let mut t: libc::tcp_info = unsafe { std::mem::zeroed() };
+        let mut len = size_of_val(&t) as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_INFO,
+                (&mut t as *mut libc::tcp_info).cast(),
+                &mut len,
+            )
+        };
+        if rc != 0
+            || (len as usize)
+                < std::mem::offset_of!(libc::tcp_info, tcpi_bytes_sent) + size_of::<u64>()
+        {
+            return None;
+        }
+        Some(TransportStats {
+            connection,
+            rtt_us: t.tcpi_rtt.into(),
+            min_rtt_us: t.tcpi_min_rtt.into(),
+            cwnd_bytes: u64::from(t.tcpi_snd_cwnd) * u64::from(t.tcpi_snd_mss),
+            path_mtu: t.tcpi_pmtu,
+            queued_bytes: t.tcpi_notsent_bytes.into(),
+            tx_bytes: t.tcpi_bytes_sent,
+            rx_bytes: t.tcpi_bytes_received,
+            queue: QueueStats::default(),
+            detail: TransportDetail::H2 {
+                rtt_var_us: t.tcpi_rttvar,
+                retransmissions: t.tcpi_total_retrans,
+                unacked_segments: t.tcpi_unacked,
+            },
+        })
+    }
+}
+#[cfg(feature = "h3")]
+impl QueuePolicy {
+    pub(crate) fn datagram_bytes(self) -> usize {
+        match self {
+            Self::Throughput => 1024 * 1024,
+            Self::Responsive | Self::Fair => 64 * 1024,
+        }
+    }
+}
+
+#[cfg(any(feature = "client", feature = "server"))]
+pub(crate) struct Pacer {
+    next: tokio::time::Instant,
+    rate: Option<NonZeroU32>,
+}
+
+#[cfg(any(feature = "client", feature = "server"))]
+impl Pacer {
+    pub(crate) fn new(rate: Option<NonZeroU32>) -> Self {
+        Self {
+            next: tokio::time::Instant::now(),
+            rate,
+        }
+    }
+    /// Permit a short burst to amortize timer wakeups. Idle time cannot build
+    /// up a large credit and each direction owns its own clock.
+    pub(crate) async fn wait(&mut self, bytes: usize) {
+        let Some(rate) = self.rate else { return };
+        let now = tokio::time::Instant::now();
+        if self.next > now + std::time::Duration::from_millis(2) {
+            tokio::time::sleep_until(self.next).await;
+        }
+        let nanos = (bytes as u64 * 8000).div_ceil(rate.get().into());
+        // Allow a late wakeup to catch up by at most one timer quantum.
+        if now.saturating_duration_since(self.next) > std::time::Duration::from_millis(2) {
+            self.next = now;
+        }
+        self.next += std::time::Duration::from_nanos(nanos);
+    }
+}
+
+/// Cumulative for the current carrier. One sample per H2 batch or H3 packet.
+#[derive(Debug, Clone, Copy, Default)]
+#[cfg_attr(feature = "cli", derive(serde::Serialize))]
+pub struct QueueStats {
+    pub submissions: u64,
+    pub submission_wait_us: u64,
+    pub max_submission_wait_us: u64,
+    pub scheduled_packets: u64,
+    pub flow_wait_us: u64,
+    pub flow_drops: u64,
+}
+
+#[cfg(any(feature = "client", feature = "server"))]
+#[derive(Clone, Default)]
+pub(crate) struct PacketPolicy {
+    pub queue: QueuePolicy,
+    pub vpn_rate_mbps: Option<NonZeroU32>,
+    stats: Option<Arc<std::sync::Mutex<QueueStats>>>,
+}
+
+#[cfg(any(feature = "client", feature = "server"))]
+impl PacketPolicy {
+    /// Wrap the sink on a connection-local config so that a server never
+    /// attributes one peer's queue delays to another peer.
+    pub(crate) fn new(policy: &mut TransportConfig) -> Self {
+        let mut result = Self {
+            queue: policy.queue,
+            vpn_rate_mbps: policy.vpn_rate_mbps,
+            stats: None,
+        };
+        if let Some(sink) = policy.on_sample.take() {
+            let stats = Arc::new(std::sync::Mutex::new(QueueStats::default()));
+            result.stats = Some(stats.clone());
+            policy.on_sample = Some(Arc::new(move |mut sample| {
+                sample.queue = *stats.lock().unwrap();
+                sink(sample);
+            }));
+        }
+        result
+    }
+    pub(crate) fn start(&self) -> Option<std::time::Instant> {
+        self.stats.as_ref().map(|_| std::time::Instant::now())
+    }
+    pub(crate) fn submitted(&self, started: Option<std::time::Instant>) {
+        if let (Some(stats), Some(started)) = (&self.stats, started) {
+            let us = started.elapsed().as_micros() as u64;
+            let mut stats = stats.lock().unwrap();
+            stats.submissions += 1;
+            stats.submission_wait_us += us;
+            stats.max_submission_wait_us = stats.max_submission_wait_us.max(us);
+        }
+    }
+    pub(crate) fn record_drop(&self) {
+        if let Some(stats) = &self.stats {
+            stats.lock().unwrap().flow_drops += 1;
+        }
+    }
+    pub(crate) fn record_flow_wait(&self, wait: std::time::Duration) {
+        if let Some(stats) = &self.stats {
+            let mut stats = stats.lock().unwrap();
+            stats.scheduled_packets += 1;
+            stats.flow_wait_us += wait.as_micros() as u64;
+        }
+    }
+}
+
+#[cfg(all(test, any(feature = "client", feature = "server")))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn pacing_limits_continuous_bursts_without_banking_idle_time() {
+        let mut p = Pacer::new(NonZeroU32::new(8));
+        for _ in 0..2 {
+            let start = tokio::time::Instant::now();
+            for _ in 0..100 {
+                p.wait(1000).await;
+            }
+            assert!(
+                (Duration::from_millis(97)..=Duration::from_millis(102)).contains(&start.elapsed())
+            );
+            tokio::time::advance(Duration::from_secs(60)).await;
+        }
+        let start = tokio::time::Instant::now();
+        let mut unrestricted = Pacer::new(None);
+        for _ in 0..100 {
+            unrestricted.wait(16000).await;
+        }
+        assert!(start.elapsed().is_zero());
+    }
+
+    #[test]
+    fn monitors_are_per_connection_and_opt_in() {
+        let mut config = TransportConfig::default();
+        assert!(PacketPolicy::new(&mut config).start().is_none());
+        config.on_sample = Some(Arc::new(|_| {}));
+        let one = PacketPolicy::new(&mut config.clone());
+        let two = PacketPolicy::new(&mut config);
+        one.record_drop();
+        one.record_flow_wait(Duration::from_micros(123));
+        one.submitted(one.start());
+        let first = *one.stats.unwrap().lock().unwrap();
+        assert_eq!(first.flow_wait_us, 123);
+        assert_eq!(first.submissions, 1);
+        assert_eq!(first.flow_drops, 1);
+        assert_eq!(two.stats.unwrap().lock().unwrap().flow_drops, 0);
+    }
+}

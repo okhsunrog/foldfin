@@ -10,6 +10,8 @@ use h2::{RecvStream, SendStream};
 use ipnet::IpNet;
 pub mod control;
 #[cfg(any(feature = "client", feature = "server"))]
+mod fair;
+#[cfg(any(feature = "client", feature = "server"))]
 use std::future::poll_fn;
 use std::net::IpAddr;
 
@@ -254,7 +256,11 @@ pub(crate) async fn bridge(
     mut output: SendStream<Bytes>,
     counters: std::sync::Arc<crate::stats::Counters>,
     status: Option<tokio::sync::watch::Sender<crate::stats::SessionState>>,
+    policy: &crate::transport::PacketPolicy,
 ) -> Result<()> {
+    if policy.queue == crate::transport::QueuePolicy::Fair {
+        device.recv = fair::wrap(device.recv, policy);
+    }
     let assignments: Vec<_> = config
         .peer
         .iter()
@@ -268,7 +274,7 @@ pub(crate) async fn bridge(
     let state = std::sync::Mutex::new(control::State::new());
     let (replies, responses) = tokio::sync::mpsc::channel::<Bytes>(16);
     tokio::select! {
-        result = send_packets(&mut *device.recv, config, &mut output, &state, responses, &counters) => result,
+        result = send_packets(&mut *device.recv, config, &mut output, &state, responses, &counters, policy) => result,
         result = receive_packets(&mut *device.send, config, &mut input, &state, replies, status.as_ref(), &counters) => result,
     }
 }
@@ -281,12 +287,19 @@ async fn send_packets(
     state: &std::sync::Mutex<control::State>,
     mut responses: tokio::sync::mpsc::Receiver<Bytes>,
     counters: &crate::stats::Counters,
+    policy: &crate::transport::PacketPolicy,
 ) -> Result<()> {
     // Drain short device bursts independently of H2 send capacity. A blocked
     // carrier still applies backpressure after this fixed queue fills. These
     // are borrowed futures, not detached tasks; session teardown drops both.
-    let (queued, mut batches) = tokio::sync::mpsc::channel(OUTBOUND_BATCHES);
-    let collect = collect_packets(recv, config, queued, counters);
+    let depth = match policy.queue {
+        crate::transport::QueuePolicy::Throughput => OUTBOUND_BATCHES,
+        crate::transport::QueuePolicy::Responsive => 4,
+        crate::transport::QueuePolicy::Fair => 1,
+    };
+    let (queued, mut batches) = tokio::sync::mpsc::channel(depth);
+    let mut pacer = crate::transport::Pacer::new(policy.vpn_rate_mbps);
+    let collect = collect_packets(recv, config, queued, counters, policy);
     let forward = async {
         loop {
             let batch = tokio::select! {
@@ -297,11 +310,14 @@ async fn send_packets(
                 }
                 batch = batches.recv() => batch.context("packet reader closed")?,
             };
+            pacer.wait(batch.wire.len()).await;
             // Advertisements may have changed while the batch was queued.
             // Apply the current route/assignment state immediately before send.
+            let queued_at = batch.queued_at;
             let data = encode_packets(batch, config, state, counters);
             if !data.is_empty() {
                 crate::h2_io::send(output, data).await?;
+                policy.submitted(queued_at);
             }
         }
         #[allow(unreachable_code)]
@@ -319,6 +335,7 @@ const OUTBOUND_BATCHES: usize = 64;
 #[cfg(any(feature = "client", feature = "server"))]
 #[derive(Default)]
 struct Batch {
+    queued_at: Option<std::time::Instant>,
     wire: Vec<u8>,
     // End of each capsule and start of its raw packet within wire.
     offsets: Vec<(u16, u16)>,
@@ -344,6 +361,7 @@ async fn collect_packets(
     config: &Config,
     queued: tokio::sync::mpsc::Sender<Batch>,
     counters: &crate::stats::Counters,
+    policy: &crate::transport::PacketPolicy,
 ) -> Result<()> {
     let mut buf = vec![0; 65536]; // large enough to detect an oversized TUN packet
     let mut work = 0;
@@ -378,6 +396,7 @@ async fn collect_packets(
             }
         }
         if !batch.wire.is_empty() {
+            batch.queued_at = policy.start();
             queued.send(batch).await.context("packet sender closed")?;
         }
     }
@@ -651,7 +670,14 @@ mod queue_tests {
         let (queued, _receiver) = tokio::sync::mpsc::channel(1);
         let config = config();
         let counters = crate::stats::Counters::default();
-        let mut task = Box::pin(collect_packets(&mut source, &config, queued, &counters));
+        let policy = Default::default();
+        let mut task = Box::pin(collect_packets(
+            &mut source,
+            &config,
+            queued,
+            &counters,
+            &policy,
+        ));
         poll_fn(|cx| {
             assert!(task.as_mut().poll(cx).is_pending());
             Poll::Ready(())
@@ -681,7 +707,14 @@ mod queue_tests {
         let observe = queued.clone();
         let config = config();
         let counters = crate::stats::Counters::default();
-        let mut producer = Box::pin(collect_packets(&mut source, &config, queued, &counters));
+        let policy = Default::default();
+        let mut producer = Box::pin(collect_packets(
+            &mut source,
+            &config,
+            queued,
+            &counters,
+            &policy,
+        ));
         tokio::time::timeout(
             std::time::Duration::from_secs(1),
             poll_fn(|cx| {
@@ -774,10 +807,14 @@ pub(crate) async fn bridge_h3(
     packets: (crate::h3_packets::Sender, crate::h3_packets::Receiver),
     counters: std::sync::Arc<crate::stats::Counters>,
     status: Option<tokio::sync::watch::Sender<crate::stats::SessionState>>,
+    policy: &crate::transport::PacketPolicy,
 ) -> Result<()> {
     let (mut output, mut input) = stream.split();
     let (sender, mut receiver) = packets;
     sender.require_vpn_mtu().await?;
+    if policy.queue == crate::transport::QueuePolicy::Fair {
+        device.recv = fair::wrap(device.recv, policy);
+    }
     let assignments: Vec<_> = config
         .peer
         .iter()
@@ -819,6 +856,7 @@ pub(crate) async fn bridge_h3(
         Err::<(), _>(anyhow::anyhow!("CONNECT-IP control stream closed"))
     };
     let upload = async {
+        let mut pacer = crate::transport::Pacer::new(policy.vpn_rate_mbps);
         let mut buffer = vec![0; 65536];
         let mut work = 0;
         loop {
@@ -828,10 +866,14 @@ pub(crate) async fn bridge_h3(
                 counters.mtu_drop();
             } else if let Some((source, destination)) = addresses(&buffer[..length])
                 && config.incoming(destination, source)
-                && state.lock().unwrap().outbound(config, source, destination)
             {
-                sender.send_packet(&buffer[..length]).await?;
-                counters.tx(length);
+                let queued_at = policy.start();
+                pacer.wait(length).await;
+                if state.lock().unwrap().outbound(config, source, destination) {
+                    sender.send_packet(&buffer[..length]).await?;
+                    policy.submitted(queued_at);
+                    counters.tx(length);
+                }
             }
             work += 1;
             if work == 32 {

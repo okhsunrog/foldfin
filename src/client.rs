@@ -36,6 +36,7 @@ pub struct ClientConfig {
 struct Inner {
     sender: h2::client::SendRequest<Bytes>,
     config: ClientConfig,
+    policy: crate::transport::PacketPolicy,
     state: watch::Receiver<SessionState>,
     publish: watch::Sender<SessionState>,
     driver: tokio::sync::Mutex<Option<JoinHandle<()>>>,
@@ -60,6 +61,13 @@ impl Client {
     /// TCP must already be connected. Android protect/network binding and Linux
     /// socket marks must be applied by the caller before connecting it.
     pub async fn connect_over(config: ClientConfig, tcp: TcpStream) -> Result<Self> {
+        Self::connect_over_with_config(config, tcp, Default::default()).await
+    }
+    pub async fn connect_over_with_config(
+        config: ClientConfig,
+        tcp: TcpStream,
+        mut policy: crate::transport::TransportConfig,
+    ) -> Result<Self> {
         let authority: http::uri::Authority = config
             .authority
             .parse()
@@ -69,7 +77,9 @@ impl Client {
                 "server authority needs a nonzero port".into(),
             ));
         }
-        tcp.set_nodelay(true)?;
+        policy.prepare_tcp(&tcp)?;
+        let packets_policy = crate::transport::PacketPolicy::new(&mut policy);
+        let mut monitor = policy.tcp_monitor(&tcp);
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         if let Some(pem) = &config.additional_ca_pem {
@@ -107,6 +117,9 @@ impl Client {
         builder
             .initial_window_size(crate::h2_window::RECEIVE_WINDOW)
             .initial_connection_window_size(crate::h2_window::RECEIVE_WINDOW);
+        if policy.queue != crate::transport::QueuePolicy::Throughput {
+            builder.max_send_buffer_size(64 * 1024);
+        }
         let (sender, mut connection) = timeout(crate::DEADLINE, builder.handshake(tls))
             .await
             .map_err(|_| Error::Timeout("H2 handshake"))??;
@@ -114,7 +127,9 @@ impl Client {
         let (publish, state) = watch::channel(SessionState::Running);
         let status = publish.clone();
         let driver = tokio::spawn(async move {
-            let state = match connection.await {
+            let result =
+                tokio::select! {result=connection=>result, _=monitor.run()=>unreachable!()};
+            let state = match result {
                 Ok(()) => SessionState::Closed,
                 Err(e) => SessionState::Failed {
                     detail: e.to_string(),
@@ -125,6 +140,7 @@ impl Client {
         Ok(Self(Arc::new(Inner {
             sender,
             config,
+            policy: packets_policy,
             state,
             publish,
             driver: tokio::sync::Mutex::new(Some(driver)),
@@ -379,6 +395,7 @@ impl PreparedVpn {
                 self.output,
                 stats,
                 Some(publish.clone()),
+                &self.client.0.policy,
             );
             let result = tokio::select! {
                 result = bridge => result.map_err(Error::from),

@@ -19,6 +19,8 @@ libc = "0.2.189"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"], optional = true }
 rustls = { optional = true, version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = { version = "2", optional = true }
+serde = { version = "1.0.230", features = ["derive"], optional = true }
+serde_json = { version = "1.0.157", optional = true }
 socket2 = { version = "0.6.7", optional = true }
 subtle = "2"
 thiserror = "2.0.21"
@@ -33,7 +35,7 @@ default = ["client", "server", "cli"]
 client = ["rustls"]
 server = ["rustls"]
 rustls = ["dep:rustls", "dep:tokio-rustls", "dep:rustls-pemfile", "dep:webpki-roots"]
-cli = ["client", "server", "dep:clap", "dep:tracing-subscriber", "tokio/rt-multi-thread", "tokio/signal"]
+cli = ["client", "server", "dep:clap", "dep:tracing-subscriber", "tokio/rt-multi-thread", "tokio/signal", "dep:serde", "dep:serde_json"]
 h3 = ["rustls", "dep:quinn", "dep:h3", "dep:h3-quinn", "dep:h3-datagram", "dep:socket2"]
 
 [patch.crates-io]

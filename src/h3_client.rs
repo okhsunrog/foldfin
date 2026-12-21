@@ -18,6 +18,7 @@ use tokio::{
 };
 struct Inner {
     config: ClientConfig,
+    policy: crate::transport::PacketPolicy,
     transport: Mutex<h3_transport::Client>,
     packets: Mutex<Hub>,
 }
@@ -29,16 +30,27 @@ impl Client {
         socket: UdpSocket,
         remote: SocketAddr,
     ) -> Result<Self> {
-        let transport = h3_transport::Client::connect(
+        Self::connect_over_with_config(config, socket, remote, Default::default()).await
+    }
+    pub async fn connect_over_with_config(
+        config: ClientConfig,
+        socket: UdpSocket,
+        remote: SocketAddr,
+        mut policy: crate::transport::TransportConfig,
+    ) -> Result<Self> {
+        let packets_policy = crate::transport::PacketPolicy::new(&mut policy);
+        let transport = h3_transport::Client::connect_with_config(
             socket,
             remote,
             &config.server_name,
             config.additional_ca_pem.as_deref(),
+            &policy,
         )
         .await?;
         let packets = Hub::new(transport.datagrams());
         Ok(Self(Arc::new(Inner {
             config,
+            policy: packets_policy,
             transport: Mutex::new(transport),
             packets: Mutex::new(packets),
         })))
@@ -173,6 +185,7 @@ impl PreparedVpn {
                 self.packets,
                 stats,
                 Some(status.clone()),
+                &_client.0.policy,
             );
             let result = tokio::select! {
                 result = bridge => result.map_err(bridge_error),

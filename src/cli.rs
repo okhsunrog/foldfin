@@ -111,8 +111,46 @@ enum Transport {
     #[cfg(feature = "h3")]
     H3,
 }
+#[derive(clap::Args)]
+struct TransportArgs {
+    /// Reduce local write-ahead for interactive workloads.
+    #[arg(long, value_enum, default_value = "throughput")]
+    queue: crate::transport::QueuePolicy,
+    /// HTTP/3 congestion controller. BBR is experimental.
+    #[cfg(feature = "h3")]
+    #[arg(long, value_enum)]
+    quic_cc: Option<crate::transport::Congestion>,
+    /// Pace outbound VPN payload per tunnel in decimal Mbit/s.
+    #[arg(long, requires = "tun")]
+    vpn_rate_mbps: Option<std::num::NonZeroU32>,
+    /// Log carrier counters as JSON every 500 ms.
+    #[arg(long)]
+    transport_stats: bool,
+}
+impl TransportArgs {
+    fn policy(self) -> crate::transport::TransportConfig {
+        let mut policy = crate::transport::TransportConfig {
+            queue: self.queue,
+            #[cfg(feature = "h3")]
+            congestion: self.quic_cc.unwrap_or_default(),
+            vpn_rate_mbps: self.vpn_rate_mbps,
+            on_sample: None,
+        };
+        if self.transport_stats {
+            policy.on_sample = Some(Arc::new(|stats| {
+                if let Ok(json) = serde_json::to_string(&stats) {
+                    tracing::info!("foldfin_transport {json}");
+                }
+            }));
+        }
+        policy
+    }
+}
+
 #[derive(Parser)]
 pub struct ClientArgs {
+    #[command(flatten)]
+    tuning: TransportArgs,
     #[arg(long, default_value = "127.0.0.1:1080")]
     listen: SocketAddr,
     #[arg(long, value_enum, default_value = "h2")]
@@ -142,6 +180,8 @@ pub struct ClientArgs {
 
 #[derive(Parser)]
 pub struct ServerArgs {
+    #[command(flatten)]
+    tuning: TransportArgs,
     /// Also serve HTTP/3 on UDP at the same listen address.
     #[cfg(feature = "h3")]
     #[arg(long)]
@@ -178,6 +218,12 @@ fn tune_udp_socket(socket: &std::net::UdpSocket) {
 }
 
 async fn run_client(args: ClientArgs) -> Result<()> {
+    #[cfg(feature = "h3")]
+    ensure!(
+        args.tuning.quic_cc.is_none() || matches!(args.transport, Transport::H3),
+        "--quic-cc requires --transport h3"
+    );
+    let tuning = args.tuning.policy();
     ensure!(
         args.listen.ip().is_loopback(),
         "SOCKS listener must be loopback"
@@ -208,7 +254,9 @@ async fn run_client(args: ClientArgs) -> Result<()> {
     let client: Carrier = match args.transport {
         Transport::H2 => {
             let tcp = timeout(crate::DEADLINE, TcpStream::connect(&args.server)).await??;
-            Client::connect_over(config, tcp).await?.into()
+            Client::connect_over_with_config(config, tcp, tuning)
+                .await?
+                .into()
         }
         #[cfg(feature = "h3")]
         Transport::H3 => {
@@ -222,7 +270,7 @@ async fn run_client(args: ClientArgs) -> Result<()> {
                 "[::]:0"
             })?;
             tune_udp_socket(&socket);
-            crate::h3_client::Client::connect_over(config, socket, address)
+            crate::h3_client::Client::connect_over_with_config(config, socket, address, tuning)
                 .await?
                 .into()
         }
@@ -271,6 +319,11 @@ async fn run_client(args: ClientArgs) -> Result<()> {
 }
 
 async fn run_server(args: ServerArgs) -> Result<()> {
+    #[cfg(feature = "h3")]
+    ensure!(
+        args.tuning.quic_cc.is_none() || args.h3,
+        "--quic-cc requires --h3"
+    );
     let vpn = if let Some(name) = args.tun {
         let policy = vpn_config(
             args.vpn_local,
@@ -325,7 +378,8 @@ async fn run_server(args: ServerArgs) -> Result<()> {
         credential: credential()?,
         allow_private: args.allow_private,
         vpn,
-    })?;
+    })?
+    .with_transport_config(args.tuning.policy());
     #[cfg(feature = "h3")]
     if args.h3 {
         let tcp = TcpListener::bind(args.listen).await?;

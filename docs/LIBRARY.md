@@ -20,6 +20,12 @@ process signals. Defaults include both roles and CLI for standalone development.
 Library consumers should disable defaults. The crate doesn't install a runtime
 or tracing subscriber, and credentials are never read from the environment.
 
+## Transport settings
+
+Use [TransportConfig](TRANSPORT-TUNING.md) to choose the QUIC congestion
+controller, observe connection statistics, limit local buffering or pace a
+VPN tunnel. Existing constructors preserve the throughput defaults.
+
 ## Client
 
 ```rust,no_run

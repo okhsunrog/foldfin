@@ -30,6 +30,13 @@ def main():
     parser.add_argument('--binary', type=Path, default=ROOT/'target/release/foldfin')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--h3', action='store_true', help='Use HTTP/3 on the outer path')
+    parser.add_argument('--quic-cc', choices=['cubic', 'bbr'])
+    parser.add_argument('--queue', choices=['throughput', 'responsive', 'fair'])
+    parser.add_argument('--vpn-rate-mbps', type=int)
+    parser.add_argument('--transport-stats', action='store_true', help='Sample the outer transport on both endpoints')
+    parser.add_argument('--seed', type=int, help='Seed packet loss independently per direction')
+    parser.add_argument('--burst-loss', action='store_true', help='Gilbert-Elliott loss, mean bad run of four packets')
+    parser.add_argument('--uplink-mbps', type=float, help='Override client to server rate')
     parser.add_argument('--skip-direct', action='store_true', help='Measure just the tunnel in paired comparisons')
     parser.add_argument('--omit', type=int, default=2, help='iperf warmup in seconds')
     parser.add_argument('--seconds', type=int, default=8)
@@ -49,6 +56,21 @@ def main():
     parser.add_argument('--profiles', nargs='+', choices=['rustls'],
                         default=['rustls'])
     args = parser.parse_args()
+    if args.quic_cc and not args.h3:
+        parser.error('--quic-cc requires --h3')
+    if args.vpn_rate_mbps is not None and (args.vpn_rate_mbps < 1 or args.modes != ['tun']):
+        parser.error('pacing requires TUN mode and a positive integer rate')
+    if args.uplink_mbps is not None and not 0 < args.uplink_mbps <= 10000:
+        parser.error('uplink must be positive and <= 10000 Mbit/s')
+    if args.seed is not None and not 0 < args.seed < 2**32 - 1:
+        parser.error('seed must be in 1..2^32-2')
+    if args.burst_loss and not args.loss_percent:
+        parser.error('burst loss requires positive loss')
+    tuning = []
+    if args.quic_cc: tuning.extend(['--quic-cc', args.quic_cc])
+    if args.queue: tuning.extend(['--queue', args.queue])
+    if args.vpn_rate_mbps: tuning.extend(['--vpn-rate-mbps', args.vpn_rate_mbps])
+    if args.transport_stats: tuning.append('--transport-stats')
     assert 0 <= args.omit <= 20 and (args.workload == 'iperf' or args.omit == 2)
     assert 3 <= args.seconds <= 60 and 1 <= args.repeats <= 5
     assert 0 <= args.rtt_ms <= 1000 and 0 <= args.loss_percent <= 5
@@ -77,6 +99,9 @@ def main():
                    tun_queue=args.tun_queue, netem_placement=args.netem_placement,
                    tcp_wmem_max=args.tcp_wmem_max, kernel=os.uname().release,
                    rate_mbps=args.rate_mbps, offloads_disabled=args.disable_offloads, flows=args.flows)
+    summary.update(quic_cc=args.quic_cc, queue=args.queue, vpn_rate_mbps=args.vpn_rate_mbps,
+                   transport_stats=args.transport_stats, seed=args.seed, burst_loss=args.burst_loss,
+                   uplink_mbps=args.uplink_mbps)
     root = lambda *cmd, **kw: run('sudo', '-n', *cmd, **kw)
 
     def command(ns, *cmd):
@@ -176,7 +201,9 @@ def main():
                 if args.disable_offloads:
                     root('ip', 'netns', 'exec', ns, 'ethtool', '-K', 'outer0', 'gro', 'off', 'gso', 'off', 'tso', 'off')
                     (args.output/(ns+'-offloads.txt')).write_text(root('ip', 'netns', 'exec', ns, 'ethtool', '-k', 'outer0').stdout)
-                if args.rtt_ms or args.loss_percent or args.rate_mbps:
+                uplink = ns == (server_ns if args.netem_placement == 'ingress' else client_ns)
+                rate = args.uplink_mbps if uplink and args.uplink_mbps else args.rate_mbps
+                if args.rtt_ms or args.loss_percent or rate:
                     impaired = 'outer0'
                     if args.netem_placement == 'ingress':
                         # Receiver-side placement avoids TCP Small Queues
@@ -190,10 +217,14 @@ def main():
                         impaired = 'delay0'
                     # Large enough queue to avoid netem's default 1000-packet cap
                     # becoming an accidental low-bandwidth link at 200 ms RTT.
+                    loss = ['random', f'{args.loss_percent}%']
+                    if args.burst_loss:
+                        transition = 25 * args.loss_percent / (100 - args.loss_percent)
+                        loss = ['gemodel', f'{transition:.7f}%', '25%', '100%', '0%']
                     root('ip', 'netns', 'exec', ns, 'tc', 'qdisc', 'add', 'dev', impaired,
                          'root', 'netem', 'limit', '100000', 'delay', f'{args.rtt_ms/2}ms',
-                         'loss', f'{args.loss_percent}%',
-                         *(['rate', f'{args.rate_mbps}mbit'] if args.rate_mbps else []))
+                         'loss', *loss, *(['seed', args.seed + int(uplink)] if args.seed else []),
+                         *(['rate', f'{rate}mbit'] if rate else []))
             endpoint = launch(server_ns, 'endpoint', *(['iperf3', '-s', '-p', '31991']
                 if args.workload == 'iperf' else [os.sys.executable, ROOT/'tests/bench_stream.py', '--server', '--address', '0.0.0.0']))
             if args.telemetry:
@@ -214,12 +245,12 @@ def main():
                 label = profile if args.workload == 'iperf' or profile == 'direct' else mode+'-'+profile
                 server = client = None
                 if profile != 'direct':
-                    server = launch(server_ns, label+f'-{repeat+1}-server', binary, 'server', *(['--h3'] if args.h3 else []),
+                    server = launch(server_ns, label+f'-{repeat+1}-server', binary, 'server', *tuning, *(['--h3'] if args.h3 else []),
                                     '--listen', '192.0.2.2:8443', '--cert', cert, '--key', key,
                                     *(['--tun', 'ffvpn0', '--vpn-local', '198.18.0.2', '--vpn-peer', '198.18.0.1']
                                       if mode == 'tun' else ['--allow-private']))
                     ready(server, label+f'-{repeat+1}-server', 'listening on')
-                    client = launch(client_ns, label+f'-{repeat+1}-client', binary, 'client', *(['--transport', 'h3'] if args.h3 else []),
+                    client = launch(client_ns, label+f'-{repeat+1}-client', binary, 'client', *tuning, *(['--transport', 'h3'] if args.h3 else []),
                                     '--server', '192.0.2.2:8443', '--server-name', 'localhost',
                                     '--ca', cert,
                                     *(['--tun', 'ffvpn0', '--vpn-local', '198.18.0.1', '--vpn-peer', '198.18.0.2']
@@ -239,6 +270,11 @@ def main():
                                  '192.0.2.2' if profile == 'direct' else '198.18.0.2',
                                  '-p', '31991', '-t', args.seconds, '-O', args.omit, '-J',
                                  '--get-server-output', *(['-R'] if reverse else []))
+                    logs = {}
+                    if args.transport_stats and mode:
+                        for side in ('client', 'server'):
+                            path = args.output/f'{label}-{repeat+1}-{side}.log'
+                            logs[side] = path, path.stat().st_size
                     capture_start = time.time()
                     result = transfer(cmd, name)
                     capture_end = time.time()
@@ -262,6 +298,17 @@ def main():
                               'mbps': data['mbps'] if args.workload in ['stream', 'mixed'] else data['end']['sum_received']['bits_per_second']/1e6,
                               'retransmits': None if args.workload in ['stream', 'mixed'] else data['end']['sum_sent'].get('retransmits')}
                     record.update(capture_start=capture_start, capture_end=capture_end)
+                    if logs:
+                        record['transport_samples'] = {}
+                        for side, (path, offset) in logs.items():
+                            with path.open('rb') as log:
+                                log.seek(offset)
+                                lines = log.read().splitlines()
+                            stats = [json.loads(line.split(b'foldfin_transport ', 1)[1])
+                                     for line in lines if b'foldfin_transport ' in line]
+                            if not stats:
+                                raise RuntimeError(f'No {side} transport samples in {name}')
+                            record['transport_samples'][side] = stats
                     if args.workload == 'mixed': record['latency'] = data['latency']
                     summary['results'].append(record); save()
                     print(f"{name}: {record['mbps']:.2f} Mbps", flush=True)

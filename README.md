@@ -69,6 +69,16 @@ The optional H3 dependencies currently require the isolated fixes documented in
 [vendor/README.md](vendor/README.md). Embedding workspace roots must apply all
 three Cargo patches; dependency-level patch tables are ignored by Cargo.
 
+## Transport tuning
+
+H3 uses CUBIC by default. Use `--quic-cc bbr` to test Quinn's experimental
+BBR on an H3 sender. For short requests competing with a bulk download on
+a known 20 Mbit/s link, try `--queue fair --vpn-rate-mbps 18` on the server.
+This trades some throughput for shorter queues. Use `--transport-stats` on
+either endpoint to log RTT, congestion window and queue counters.
+See [configuration and reproduction](docs/TRANSPORT-TUNING.md) and
+[local mixed traffic results](docs/MIXED-TRANSPORT-2026-12-21.md).
+
 ## Documentation and acceptance
 
 - [Library API and lifecycle](docs/LIBRARY.md)

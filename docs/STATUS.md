@@ -1,4 +1,11 @@
-# Current status — 2026-10-18
+# Engine status — 2026-12-21
+
+Local [throughput and recovery measurements](TUN-PERFORMANCE-2026-12-21.md)
+cover the revised packet engine, multiple H2 connections and Linux TUN queues.
+The [library guide](LIBRARY.md) describes credit allocation, H3 path checks and
+packet-device limits. No remote rollout or host application update is included.
+
+## Delivery snapshot — 2026-10-18
 
 This is a delivery snapshot. IMPLEMENTATION and benchmark reports retain historical
 results; they do not describe the deployed service or the current TLS fingerprint.
@@ -34,9 +41,9 @@ observed error for a later stop. Recovery and underlay changes log a preceding
 carrier failure at debug level and continue; they do not fail solely because the
 old carrier failed. A repeated completed stop succeeds.
 
-Route indexing and moving packet writes outside the generation lock remain deferred
-until profiling justifies them. The generation fence and source/destination policy
-must survive any optimization. H3 vendor patches remain necessary for this pinned
+The December update indexes route starts. Packet writes remain under the
+generation lock. The generation fence and source/destination policy must
+survive any optimization. H3 vendor patches remain necessary for this pinned
 source; their rationale is in vendor/README.md.
 
 ## Next acceptance gates

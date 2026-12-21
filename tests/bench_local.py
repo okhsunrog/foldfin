@@ -29,6 +29,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, default=ROOT/'target/release/foldfin')
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--h3', action='store_true', help='Use HTTP/3 on the outer path')
+    parser.add_argument('--skip-direct', action='store_true', help='Measure just the tunnel in paired comparisons')
+    parser.add_argument('--omit', type=int, default=2, help='iperf warmup in seconds')
     parser.add_argument('--seconds', type=int, default=8)
     parser.add_argument('--repeats', type=int, default=2)
     parser.add_argument('--rtt-ms', type=float, default=200)
@@ -46,6 +49,7 @@ def main():
     parser.add_argument('--profiles', nargs='+', choices=['rustls'],
                         default=['rustls'])
     args = parser.parse_args()
+    assert 0 <= args.omit <= 20 and (args.workload == 'iperf' or args.omit == 2)
     assert 3 <= args.seconds <= 60 and 1 <= args.repeats <= 5
     assert 0 <= args.rtt_ms <= 1000 and 0 <= args.loss_percent <= 5
     assert args.workload in ['stream', 'mixed'] or args.modes == ['tun'], 'proxy requires stream workload'
@@ -67,9 +71,9 @@ def main():
                'workload': 'Foldfin CLI, real TUN, iperf3 TCP, MTU 1280',
                'requested_rtt_ms': args.rtt_ms,
                'loss_percent_per_outer_direction': args.loss_percent,
-               'seconds': args.seconds, 'omit_seconds': 2,
+               'seconds': args.seconds, 'omit_seconds': args.omit,
                'cpu': run('lscpu').stdout, 'results': [], 'cleanup': False}
-    summary.update(workload=args.workload, modes=args.modes, telemetry=args.telemetry,
+    summary.update(transport="h3" if args.h3 else "h2", workload=args.workload, modes=args.modes, telemetry=args.telemetry,
                    tun_queue=args.tun_queue, netem_placement=args.netem_placement,
                    tcp_wmem_max=args.tcp_wmem_max, kernel=os.uname().release,
                    rate_mbps=args.rate_mbps, offloads_disabled=args.disable_offloads, flows=args.flows)
@@ -197,24 +201,25 @@ def main():
                     log = open(args.output/(ns+'-packets.log'), 'w'); files.append(log)
                     capture = subprocess.Popen(
                         ['sudo', '-n', 'ip', 'netns', 'exec', ns, 'tcpdump',
-                         '--immediate-mode', '-nn', '-tt', '-q', '-l', '-i', 'outer0', '-Q', 'out',
-                         'tcp and (port 8443 or port 31991 or port 31992)'], stdout=log, stderr=log)
+                         '--immediate-mode', '-B', '8192', '-nn', '-tt', '-q', '-l', '-i', 'outer0', '-Q', 'out',
+                         '(tcp or udp) and (port 8443 or port 31991 or port 31992)'], stdout=log, stderr=log)
                     processes.append(capture)
                     captures.append(capture)
             time.sleep(.2)
             assert endpoint.poll() is None
-            cases = [(p, mode, repeat) for p, mode in [('direct', None)] + [(p, mode) for mode in args.modes for p in args.profiles]
+            reference = [] if args.skip_direct else [('direct', None)]
+            cases = [(p, mode, repeat) for p, mode in reference + [(p, mode) for mode in args.modes for p in args.profiles]
                      for repeat in range(args.repeats)]
             for profile, mode, repeat in cases:
                 label = profile if args.workload == 'iperf' or profile == 'direct' else mode+'-'+profile
                 server = client = None
                 if profile != 'direct':
-                    server = launch(server_ns, label+f'-{repeat+1}-server', binary, 'server',
+                    server = launch(server_ns, label+f'-{repeat+1}-server', binary, 'server', *(['--h3'] if args.h3 else []),
                                     '--listen', '192.0.2.2:8443', '--cert', cert, '--key', key,
                                     *(['--tun', 'ffvpn0', '--vpn-local', '198.18.0.2', '--vpn-peer', '198.18.0.1']
                                       if mode == 'tun' else ['--allow-private']))
                     ready(server, label+f'-{repeat+1}-server', 'listening on')
-                    client = launch(client_ns, label+f'-{repeat+1}-client', binary, 'client',
+                    client = launch(client_ns, label+f'-{repeat+1}-client', binary, 'client', *(['--transport', 'h3'] if args.h3 else []),
                                     '--server', '192.0.2.2:8443', '--server-name', 'localhost',
                                     '--ca', cert,
                                     *(['--tun', 'ffvpn0', '--vpn-local', '198.18.0.1', '--vpn-peer', '198.18.0.2']
@@ -232,7 +237,7 @@ def main():
                     else:
                         cmd = command(client_ns, 'iperf3', '-c',
                                  '192.0.2.2' if profile == 'direct' else '198.18.0.2',
-                                 '-p', '31991', '-t', args.seconds, '-O', '2', '-J',
+                                 '-p', '31991', '-t', args.seconds, '-O', args.omit, '-J',
                                  '--get-server-output', *(['-R'] if reverse else []))
                     capture_start = time.time()
                     result = transfer(cmd, name)
@@ -263,6 +268,8 @@ def main():
                 if client: stop(client)
                 if server: stop(server)
             for ns in namespaces:
+                (args.output/(ns+'-links.json')).write_text(
+                    root('ip', '-n', ns, '-s', '-j', 'link', 'show', 'dev', 'ffvpn0').stdout)
                 (args.output/(ns+'-qdisc.json')).write_text(
                     root('ip', 'netns', 'exec', ns, 'tc', '-s', '-j', 'qdisc', 'show').stdout)
     finally:

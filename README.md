@@ -60,6 +60,11 @@ Credentials use `FOLDFIN_TOKEN`; do not put real tokens in command arguments or
 logs. Certificate verification remains enabled. The CLI opens an externally
 prepared TUN and does not configure host routes or DNS.
 
+For H3, prepare a TUN with MTU 1280 at both ends. A shared H2/H3 listener
+uses the same limit. H2 alone supports up to 1500. Recent peers negotiate
+[full-size H3 datagram probes](docs/LIBRARY.md#h3-datagram-checks).
+A successful probe says nothing about OS DNS or internet forwarding.
+
 The optional H3 dependencies currently require the isolated fixes documented in
 [vendor/README.md](vendor/README.md). Embedding workspace roots must apply all
 three Cargo patches; dependency-level patch tables are ignored by Cargo.
@@ -72,6 +77,7 @@ three Cargo patches; dependency-level patch tables are ignored by Cargo.
 - [Implementation history and open gates](docs/IMPLEMENTATION.md)
 - [Server review and completion architecture](docs/SERVER-REVIEW.md)
 - [Validation history](docs/VALIDATION.md)
+- [Local H2/H3 performance and recovery checks](docs/TUN-PERFORMANCE-2026-12-21.md)
 - [Measured Singapore H2 performance](docs/BENCHMARK-SINGAPORE-2026-10-12.md)
 
 Only Singapore is in the current remote test cycle. Direct-WAN acceptance uses a

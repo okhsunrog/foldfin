@@ -1367,3 +1367,65 @@ async fn carrier_telemetry_reports_live_data_and_stops_with_the_driver() {
         fixture.stop().await;
     }
 }
+
+#[cfg(feature = "h3")]
+#[tokio::test]
+async fn auto_does_not_ignore_tls_or_authorization_failures() {
+    use foldfin::{
+        auto::{Auto, Protocol},
+        error::Error,
+        session::{Carrier, Session},
+    };
+    let (server_device, _tx, _rx) = device(Arc::new(AtomicUsize::new(0)));
+    let factory = Arc::new(Factory(Mutex::new(Some(server_device))));
+    let fixture = Fixture::new(Some(VpnConfig {
+        policy: config("198.18.0.2", "198.18.0.1"),
+        device: factory.clone(),
+    }))
+    .await;
+    let mut auto = Auto::default();
+    let (packet_device, _tx, _rx) = device(Arc::new(AtomicUsize::new(0)));
+    let mut session = Session::new(config("198.18.0.1", "198.18.0.2"), packet_device).unwrap();
+    // Even a working H2 candidate cannot override a certificate error on H3.
+    let endpoint = &fixture;
+    let error = auto
+        .attach(&mut session, |kind| async move {
+            match kind {
+                Protocol::H2 => Ok(Carrier::H2(endpoint.client().await)),
+                Protocol::H3 => Err(Error::Tls(anyhow::anyhow!("bad identity"))),
+            }
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Tls(_)));
+    assert!(factory.0.lock().unwrap().is_some());
+    let denied = Credential::bearer("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+    let config = ClientConfig {
+        authority: "localhost:8443".into(),
+        server_name: "localhost".into(),
+        credential: denied,
+        additional_ca_pem: Some(fixture.certificate.clone()),
+    };
+    let address = fixture.address;
+    let result = auto
+        .attach(&mut session, |kind| {
+            let config = config.clone();
+            async move {
+                match kind {
+                    Protocol::H2 => Ok(Client::connect_over(
+                        config,
+                        TcpStream::connect(address).await?,
+                    )
+                    .await?
+                    .into()),
+                    Protocol::H3 => Err(Error::Timeout("QUIC handshake")),
+                }
+            }
+        })
+        .await;
+    assert!(!result.unwrap_err().permits_transport_fallback());
+    assert!(factory.0.lock().unwrap().is_some());
+    assert_eq!(session.reconnects(), 0);
+    session.stop().await.unwrap();
+    fixture.stop().await;
+}

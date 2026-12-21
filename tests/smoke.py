@@ -85,6 +85,32 @@ def main():
             server = launch('server', ['--listen', f'127.0.0.1:{server_port}', '--cert', str(cert), '--key', str(key), '--allow-private'])
             wait_port(server_port, server)
             client_args = ['--server', f'127.0.0.1:{server_port}', '--server-name', 'localhost', '--ca', str(cert)]
+            if not args_namespace.legacy_binaries:
+                diagnose = [str(binaries/'foldfin'), 'diagnose', *client_args,
+                            '--control-port', str(server_port), '--rounds', '2',
+                            '--echo-target', f'127.0.0.1:{echo.getsockname()[1]}']
+                modes = ['h2']
+                if args_namespace.h3:
+                    diagnose.append('--h3')
+                    modes.append('h3')
+                for success in [True, False]:
+                    auth = env if success else dict(env, FOLDFIN_TOKEN=secrets.token_hex(32))
+                    result = subprocess.run(diagnose, env=auth, capture_output=True, text=True, timeout=60)
+                    assert auth['FOLDFIN_TOKEN'] not in result.stdout + result.stderr
+                    report = json.loads(result.stdout)
+                    assert (result.returncode == 0) == report['ok'] == success
+                    for mode in modes + ['https']:
+                        rows = [r for r in report['attempts'] if r['mode'] == mode]
+                        assert len(rows) == 2
+                        for row in rows:
+                            if mode == 'https':
+                                assert row['ok'] and row['steps'][-1]['status'] == 200
+                            elif success:
+                                assert row['ok'] and [s['read_bytes'] for s in row['steps']
+                                    if s['stage'] == 'echo'] == [1024, 65536, 1048576]
+                            else:
+                                assert not row['ok'] and row['steps'][-1]['stage'] == 'connect'
+                print('PASS: JSON diagnostics, reconnect, control GET, echo sizes and token redaction')
             client = launch('client', client_args + ['--listen', f'127.0.0.1:{socks_port}'])
             wait_port(socks_port, client)
             def transfer(_):

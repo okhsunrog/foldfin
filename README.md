@@ -69,6 +69,14 @@ The optional H3 dependencies currently require the isolated fixes documented in
 [vendor/README.md](vendor/README.md). Embedding workspace roots must apply all
 three Cargo patches; dependency-level patch tables are ignored by Cargo.
 
+## Automatic VPN and diagnostics
+
+With the h3 feature, `client --transport auto` selects H2 or H3 and can
+recover a VPN on the same prepared 1280-byte TUN. Use `--queue adaptive` on
+each VPN sender to experiment with feedback-based pacing. `foldfin diagnose`
+outputs JSON. See [setup and limitations](docs/ADAPTIVE-TRANSPORT.md) and
+[dynamic link measurements](docs/DYNAMIC-PATH.md).
+
 ## Transport tuning
 
 H3 uses CUBIC by default. Use `--quic-cc bbr` to test Quinn's experimental

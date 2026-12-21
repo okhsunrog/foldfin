@@ -16,8 +16,9 @@ do not change authentication, capsule negotiation or the packet format.
 | `--queue throughput` | Retain 64 outbound H2 batches, the h2 crate's send buffer and Quinn's 1 MiB datagram send queue. |
 | `--queue responsive` | Four H2 batches, a 64 KiB H2 send buffer target, 64 KiB TCP_NOTSENT_LOWAT on Linux and a 64 KiB QUIC datagram send queue. |
 | `--queue fair` | Use the smaller transport buffers, one H2 batch and a bounded per-flow scheduler on CONNECT-IP. TCP proxy streams only get the buffer settings. |
+| `--queue adaptive` | [Feedback-based VPN pacing](ADAPTIVE-TRANSPORT.md) with fair scheduling. The optional rate sets a ceiling. |
 | `--vpn-rate-mbps N` | Pace each outbound VPN tunnel at a positive integer target in decimal Mbit/s. Requires `--tun`. |
-| `--transport-stats` | Emit a JSON record after the `foldfin_transport` marker in the info log every 500 ms per connection. |
+| `--transport-stats` | Emit a JSON record after the `foldfin_transport` marker in the info log every 500 ms per connection or 250 ms for adaptive pacing. |
 
 For example, on a measured 20 Mbit/s downlink, try adding
 `--queue fair --vpn-rate-mbps 18 --transport-stats` to the server command.
@@ -29,7 +30,7 @@ node traffic. It is unsuitable for billing or access enforcement.
 The pacer accounts for IP bytes on H3 and encoded batch lengths on H2, with
 a 2 ms scheduling allowance. One packet or batch can exceed this allowance.
 Control messages and transport overhead are outside this accounting.
-There is no automatic path capacity estimator.
+Use the adaptive profile to adjust the pacing target as the link changes.
 
 The fair scheduler reads at most 32 packets per poll and stores at most 512
 packets per tunnel. It serves one packet at a time from each active flow.

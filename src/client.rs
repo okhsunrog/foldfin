@@ -33,6 +33,29 @@ pub struct ClientConfig {
     pub additional_ca_pem: Option<Vec<u8>>,
 }
 
+struct Probe {
+    ping: h2::PingPong,
+    pending: bool,
+}
+impl Probe {
+    async fn run(&mut self) -> Result<()> {
+        // Cancelling ping() does not cancel a PING already handed to h2.
+        // Drain its reply before issuing a fresh probe on the same carrier.
+        if self.pending {
+            self.finish().await?;
+        }
+        self.ping.send_ping(h2::Ping::opaque())?;
+        self.pending = true;
+        self.finish().await
+    }
+    async fn finish(&mut self) -> Result<()> {
+        let result = std::future::poll_fn(|cx| self.ping.poll_pong(cx)).await;
+        self.pending = false;
+        result?;
+        Ok(())
+    }
+}
+
 struct Inner {
     sender: h2::client::SendRequest<Bytes>,
     config: ClientConfig,
@@ -40,7 +63,7 @@ struct Inner {
     state: watch::Receiver<SessionState>,
     publish: watch::Sender<SessionState>,
     driver: tokio::sync::Mutex<Option<JoinHandle<()>>>,
-    ping: tokio::sync::Mutex<h2::PingPong>,
+    ping: tokio::sync::Mutex<Probe>,
     counters: Arc<Counters>,
 }
 
@@ -144,7 +167,10 @@ impl Client {
             state,
             publish,
             driver: tokio::sync::Mutex::new(Some(driver)),
-            ping: tokio::sync::Mutex::new(ping),
+            ping: tokio::sync::Mutex::new(Probe {
+                ping,
+                pending: false,
+            }),
             counters: Arc::new(Counters::default()),
         })))
     }
@@ -162,11 +188,41 @@ impl Client {
     /// Carrier liveness only. Does not prove IP forwarding or destination reachability.
     pub async fn probe(&self) -> Result<()> {
         timeout(crate::DEADLINE, async {
-            self.0.ping.lock().await.ping(h2::Ping::opaque()).await
+            self.0.ping.lock().await.run().await
         })
         .await
         .map_err(|_| Error::Timeout("carrier probe"))??;
         Ok(())
+    }
+
+    /// Bounded HTTPS reference request. Never send tunnel credentials.
+    #[cfg(feature = "cli")]
+    pub(crate) async fn control_get(&self, port: u16) -> Result<(u16, usize)> {
+        let host = &self.0.config.server_name;
+        let host = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{host}]")
+        } else {
+            host.clone()
+        };
+        let request = http::Request::builder()
+            .uri(format!("https://{host}:{port}/"))
+            .body(())
+            .map_err(|e| Error::InvalidConfig(e.to_string()))?;
+        let mut sender = self.0.sender.clone().ready().await?;
+        let (response, _) = sender.send_request(request, true)?;
+        let response = response.await?;
+        let status = response.status().as_u16();
+        let mut body = response.into_body();
+        let mut total = 0;
+        while let Some(bytes) = body.data().await {
+            let bytes = bytes?;
+            total += bytes.len();
+            body.flow_control().release_capacity(bytes.len())?;
+            if total >= 1024 * 1024 {
+                break;
+            }
+        }
+        Ok((status, total))
     }
 
     pub async fn stop(self) -> Result<()> {
@@ -398,7 +454,10 @@ impl PreparedVpn {
                 &self.client.0.policy,
             );
             let result = tokio::select! {
-                result = bridge => result.map_err(Error::from),
+                result = bridge => result.map_err(|error| match error.downcast::<h2::Error>() {
+                    Ok(e)=>Error::H2(e),
+                    Err(e)=>Error::Protocol(e)
+                }),
                 result = configuration_deadline(publish.subscribe()) => result,
                 _ = async { while matches!(*carrier.borrow_and_update(), SessionState::Running) { if carrier.changed().await.is_err() { break; } } } => Err(Error::Closed),
             };
@@ -514,6 +573,36 @@ async fn stop_driver(driver: &tokio::sync::Mutex<Option<JoinHandle<()>>>) {
 #[cfg(test)]
 mod lifecycle_tests {
     use super::*;
+    #[tokio::test]
+    async fn cancelled_ping_does_not_poison_the_next_probe() {
+        let (client, server) = tokio::io::duplex(16 * 1024);
+        let (_send, mut conn) = h2::client::handshake(client).await.unwrap();
+        let mut probe = Probe {
+            ping: conn.ping_pong().unwrap(),
+            pending: false,
+        };
+        let driver = tokio::spawn(conn);
+        let mut server = h2::server::handshake(server).await.unwrap();
+        // The server does not poll its connection until the first wait is cancelled.
+        assert!(
+            timeout(std::time::Duration::from_millis(10), probe.run())
+                .await
+                .is_err()
+        );
+        assert!(probe.pending);
+        let peer = tokio::spawn(async move {
+            let _ = server.accept().await;
+        });
+        timeout(std::time::Duration::from_secs(2), probe.run())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!probe.pending);
+        driver.abort();
+        peer.abort();
+        let _ = tokio::join!(driver, peer);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn deadline_applies_before_confirmation_and_restarts_after_withdrawal() {
         let (_hold, state) = watch::channel(SessionState::AwaitingConfiguration);

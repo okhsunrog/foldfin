@@ -1,4 +1,7 @@
 //! Process adapters for the CLI and legacy client/server launchers.
+#[cfg(feature = "h3")]
+mod automatic;
+mod diagnose;
 use crate::{
     client::{Client, ClientConfig},
     credential::Credential,
@@ -33,6 +36,8 @@ pub struct Cli {
 enum Command {
     Client(ClientArgs),
     Server(ServerArgs),
+    /// Emit a JSON report for the selected endpoint.
+    Diagnose(diagnose::Args),
 }
 
 fn init_logging() {
@@ -93,6 +98,7 @@ pub async fn run() -> Result<()> {
     match Cli::parse().command {
         Command::Client(args) => run_client(args).await,
         Command::Server(args) => run_server(args).await,
+        Command::Diagnose(args) => args.run().await,
     }
 }
 
@@ -110,20 +116,23 @@ enum Transport {
     H2,
     #[cfg(feature = "h3")]
     H3,
+    /// Probe H2/H3 and recover a VPN on the same packet device.
+    #[cfg(feature = "h3")]
+    Auto,
 }
 #[derive(clap::Args)]
 struct TransportArgs {
-    /// Reduce local write-ahead for interactive workloads.
+    /// Queue policy. Adaptive uses local transport feedback for VPN pacing.
     #[arg(long, value_enum, default_value = "throughput")]
     queue: crate::transport::QueuePolicy,
     /// HTTP/3 congestion controller. BBR is experimental.
     #[cfg(feature = "h3")]
     #[arg(long, value_enum)]
     quic_cc: Option<crate::transport::Congestion>,
-    /// Pace outbound VPN payload per tunnel in decimal Mbit/s.
+    /// Outbound VPN Mbit/s per tunnel. Acts as a ceiling in adaptive mode.
     #[arg(long, requires = "tun")]
     vpn_rate_mbps: Option<std::num::NonZeroU32>,
-    /// Log carrier counters as JSON every 500 ms.
+    /// Log carrier counters as JSON every 500 ms (adaptive 250 ms).
     #[arg(long)]
     transport_stats: bool,
 }
@@ -158,6 +167,10 @@ pub struct ClientArgs {
     /// Server address, e.g. vpn.example.com:443; TLS name is set separately.
     #[arg(long)]
     server: String,
+    /// Additional dial targets sharing the original TLS identity and authority.
+    #[cfg(feature = "h3")]
+    #[arg(long)]
+    fallback_server: Vec<String>,
     #[arg(long)]
     server_name: String,
     /// Additional trusted PEM CA certificate. Never disables verification.
@@ -220,8 +233,8 @@ fn tune_udp_socket(socket: &std::net::UdpSocket) {
 async fn run_client(args: ClientArgs) -> Result<()> {
     #[cfg(feature = "h3")]
     ensure!(
-        args.tuning.quic_cc.is_none() || matches!(args.transport, Transport::H3),
-        "--quic-cc requires --transport h3"
+        args.tuning.quic_cc.is_none() || matches!(args.transport, Transport::H3 | Transport::Auto),
+        "--quic-cc requires --transport h3 or auto"
     );
     let tuning = args.tuning.policy();
     ensure!(
@@ -251,7 +264,25 @@ async fn run_client(args: ClientArgs) -> Result<()> {
         credential: credential()?,
         additional_ca_pem: args.ca.map(std::fs::read).transpose()?,
     };
+    #[cfg(feature = "h3")]
+    let endpoints = {
+        ensure!(
+            args.fallback_server.is_empty() || matches!(args.transport, Transport::Auto),
+            "--fallback-server requires --transport auto"
+        );
+        let mut endpoints = vec![args.server.clone()];
+        endpoints.extend(args.fallback_server);
+        endpoints
+    };
+    #[cfg(all(target_os = "linux", feature = "h3"))]
+    if matches!(args.transport, Transport::Auto)
+        && let (Some(name), Some(policy)) = (&args.tun, &policy)
+    {
+        return automatic::vpn(name, &endpoints, &config, &tuning, policy.clone()).await;
+    }
     let client: Carrier = match args.transport {
+        #[cfg(feature = "h3")]
+        Transport::Auto => automatic::proxy(&endpoints, &config, &tuning).await?,
         Transport::H2 => {
             let tcp = timeout(crate::DEADLINE, TcpStream::connect(&args.server)).await??;
             Client::connect_over_with_config(config, tcp, tuning)

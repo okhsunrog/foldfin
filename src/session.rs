@@ -109,7 +109,7 @@ impl Carrier {
             Self::H3(c) => c.stop().await,
         }
     }
-    async fn probe(&self) -> Result<()> {
+    pub async fn probe(&self) -> Result<()> {
         match self {
             Self::H2(c) => c.probe().await,
             #[cfg(feature = "h3")]
@@ -275,6 +275,24 @@ impl Session {
                 detail: "underlay changed".into(),
             });
         }
+    }
+    #[cfg(feature = "h3")]
+    pub(crate) fn carrier(&self) -> Option<&Carrier> {
+        self.client.as_ref()
+    }
+
+    #[cfg(feature = "h3")]
+    pub(crate) async fn detach(&mut self) -> Option<Error> {
+        self.stop_carrier().await;
+        let error = self.cleanup_error.take();
+        if self.device.is_some() {
+            self.events.send_replace(Event::CarrierLost {
+                detail: error
+                    .as_ref()
+                    .map_or_else(|| "carrier detached".into(), ToString::to_string),
+            });
+        }
+        error
     }
     async fn stop_carrier(&mut self) {
         // Retain handles while awaiting them: cancellation never detaches cleanup.

@@ -90,8 +90,9 @@ def main():
     parser.add_argument('--output', type=pathlib.Path, help='Retain logs and packet metadata, without TLS keys')
     parser.add_argument('--routed', action='store_true', help='Add a third node behind the server')
     parser.add_argument('--h3', action='store_true', help='Use HTTP/3 datagrams and an inner MTU of 1280')
+    parser.add_argument('--auto', action='store_true', help='Exercise live H3 to H2 failover and cold UDP failure')
     parser.add_argument('--quic-cc', choices=['cubic', 'bbr'])
-    parser.add_argument('--queue', choices=['throughput', 'responsive', 'fair'])
+    parser.add_argument('--queue', choices=['throughput', 'responsive', 'fair', 'adaptive'])
     parser.add_argument('--vpn-rate-mbps', type=int)
     parser.add_argument('--worker', choices=['echo', 'probe'])
     parser.add_argument('--address')
@@ -99,6 +100,8 @@ def main():
     args = parser.parse_args()
     if args.worker:
         worker(args.worker, args.address, args.expect_source); return
+    if args.auto:
+        args.h3 = True
     if args.quic_cc and not args.h3:
         parser.error('--quic-cc requires --h3')
     if args.binary:
@@ -125,10 +128,11 @@ def main():
                 'setpriv', '--reuid', str(os.getuid()), '--regid', str(os.getgid()), '--clear-groups', *map(str, cmd)]
     def run(ns, *cmd):
         return subprocess.run(ns_cmd(ns, *cmd), check=True, env=env, timeout=45)
-    def launch(ns, log, *cmd, environment=None):
+    def launch(ns, log, *cmd, environment=None, auto=False):
         if cmd[0] in [binaries/'server', binaries/'client']:
             if args.h3:
-                cmd = (*cmd, *(['--h3'] if cmd[0] == binaries/'server' else ['--transport', 'h3']))
+                protocol = 'auto' if auto else 'h3'
+                cmd = (*cmd, *(['--h3'] if cmd[0] == binaries/'server' else ['--transport', protocol]))
             if args.quic_cc: cmd = (*cmd, '--quic-cc', args.quic_cc)
             if args.queue: cmd = (*cmd, '--queue', args.queue)
             if args.vpn_rate_mbps is not None: cmd = (*cmd, '--vpn-rate-mbps', args.vpn_rate_mbps)
@@ -216,8 +220,8 @@ def main():
                 server = launch(server_ns, server_log, binaries/'server', '--listen', '192.0.2.2:8443', '--cert', cert, '--key', key,
                     '--tun', 'ffvpn0', '--vpn-local', '198.18.0.2,fd42:6d69:6d69::2', '--vpn-peer', '198.18.0.1,fd42:6d69:6d69::1',
                     *(['--vpn-local-routes', '198.19.0.0/24,fd42:6d69:6c61::/64'] if args.routed else []))
-                def wait_log(path, needle, process):
-                    deadline = time.monotonic() + 15
+                def wait_log(path, needle, process, seconds=15):
+                    deadline = time.monotonic() + seconds
                     while time.monotonic() < deadline:
                         if process.poll() is not None: raise RuntimeError(path.read_text())
                         if needle in path.read_text(): return
@@ -235,7 +239,7 @@ def main():
                         assert oversized.wait(timeout=10) != 0
                         assert 'MTU 1500 exceeds transport maximum 1280' in (tmp/'mtu.log').read_text()
                     privileged('ip', '-n', client_ns, 'link', 'set', 'ffvpn0', 'mtu', '1280')
-                client = launch(client_ns, client_log, *client_args)
+                client = launch(client_ns, client_log, *client_args, auto=args.auto)
                 wait_log(tmp/'client.log', 'CONNECT-IP ready', client)
                 wait_log(tmp/'client.log', 'configuration confirmed', client)
                 with open(tmp/'rejected.log', 'w+') as rejected_log:
@@ -286,6 +290,38 @@ def main():
                         run(client_ns, sys.executable, SCRIPT, '--worker', 'probe', '--address', address)
                     privileged('ip', '-n', server_ns, 'link', 'set', 'mls0', 'mtu', '1500')
                     privileged('ip', '-n', lan_ns, 'link', 'set', 'ml0', 'mtu', '1500')
+                if args.auto:
+                    log_path = tmp/'client.log'
+                    wait_log(log_path, 'transport=H3', client)
+                    # Block only large upstream UDP. Small packets and TCP still work.
+                    def nft(*cmd):
+                        privileged('ip', 'netns', 'exec', client_ns, 'nft', *cmd)
+                    nft('add', 'table', 'ip', 'foldfin_test')
+                    nft('add', 'chain', 'ip', 'foldfin_test', 'out',
+                        '{ type filter hook output priority 0; policy accept; }')
+                    nft('add', 'rule', 'ip', 'foldfin_test', 'out',
+                        'udp dport 8443 ip length > 1000 drop')
+                    wait_log(log_path, 'transport=H2 reconnects=1', client, 75)
+                    run(client_ns, 'ping', '-n', '-c', '2', '-W', '3', '198.18.0.2')
+                    run(client_ns, sys.executable, SCRIPT, '--worker', 'probe', '--address', 'fd42:6d69:6d69::2')
+                    nft('delete', 'table', 'ip', 'foldfin_test')
+                    # Restore UDP, then invalidate just the test client's outer TCP.
+                    privileged('ip', 'netns', 'exec', client_ns, 'ss', '-K', 'dst', '192.0.2.2',
+                               'dport', '=', ':8443')
+                    wait_log(log_path, 'transport=H3 reconnects=2', client, 25)
+                    run(client_ns, 'ping', '-n', '-c', '2', '-W', '3', '198.18.0.2')
+                    assert client.poll() is None
+                    print('Auto recovered H3 -> H2 -> H3 on the original client and device', flush=True)
+                    # Signal only the Foldfin process in this disposable namespace.
+                    ids = subprocess.check_output(['sudo', '-n', 'ip', 'netns', 'pids', client_ns],
+                                                  text=True).split()
+                    clients = [pid for pid in ids if pathlib.Path(f'/proc/{pid}/comm').read_text().strip()
+                               in ('foldfin', 'client')]
+                    assert len(clients) == 1, clients
+                    privileged('kill', '-HUP', clients[0])
+                    wait_log(log_path, 'reconnects=3', client, 25)
+                    run(client_ns, 'ping', '-n', '-c', '1', '-W', '3', '198.18.0.2')
+                    print('SIGHUP re-evaluation passed', flush=True)
                 # Impair only the carrier interface, leaving the inner TUN untouched.
                 privileged('ip', 'netns', 'exec', client_ns, 'tc', 'qdisc', 'add', 'dev', 'mc0', 'root', 'netem', 'delay', '10ms', 'loss', '1%')
                 run(client_ns, sys.executable, SCRIPT, '--worker', 'probe', '--address', '198.18.0.2')
@@ -294,13 +330,24 @@ def main():
                 pids = subprocess.check_output(['sudo', '-n', 'ip', 'netns', 'pids', client_ns], text=True).split()
                 privileged('kill', '-TERM', *pids)
                 client.wait(timeout=10)
+                if args.auto:
+                    nft('add', 'table', 'ip', 'foldfin_test')
+                    nft('add', 'chain', 'ip', 'foldfin_test', 'out',
+                        '{ type filter hook output priority 0; policy accept; }')
+                    nft('add', 'rule', 'ip', 'foldfin_test', 'out', 'udp dport 8443 drop')
+                    # A failed primary dial may advance to a second address.
+                    client_args[2] = '192.0.2.2:8444'
+                    client_args.extend(['--fallback-server', '192.0.2.2:8443'])
                 for attempt in range(2):
                     try:
-                        client = launch(client_ns, client_log, *client_args)
+                        client = launch(client_ns, client_log, *client_args, auto=args.auto)
                         time.sleep(.3)
                         if client.poll() is None: break
                     except Exception:
                         if attempt: raise
+                if args.auto:
+                    wait_log(tmp/'client.log', 'transport=H2 reconnects=0', client)
+                    nft('delete', 'table', 'ip', 'foldfin_test')
                 assert client.poll() is None, (tmp/'client.log').read_text()
                 run(client_ns, 'ping', '-n', '-c', '2', '-W', '3', '198.18.0.2')
                 snapshot()

@@ -12,6 +12,8 @@ pub mod adapters;
 pub mod admission;
 #[cfg(feature = "server")]
 pub mod authorization;
+#[cfg(all(feature = "client", feature = "h3"))]
+pub mod auto;
 #[cfg(feature = "cli")]
 pub mod cli;
 #[cfg(feature = "client")]

@@ -140,7 +140,7 @@ def main():
     p.add_argument('--output', required=True, type=Path)
     p.add_argument('--binary', required=True, type=Path)
     p.add_argument('--transport', nargs='+', choices=['h2','cubic','bbr'], default=['h2','cubic','bbr'])
-    p.add_argument('--profile', nargs='+', choices=['throughput','responsive','paced','paced-responsive','fair','paced-fair'],
+    p.add_argument('--profile', nargs='+', choices=['throughput','responsive','paced','paced-responsive','fair','paced-fair','adaptive'],
                    default=['throughput'])
     p.add_argument('--rtt', nargs='+', type=int, default=[50,100,200,300])
     p.add_argument('--loss', nargs='+', type=float, default=[0,.1,1,3,5])

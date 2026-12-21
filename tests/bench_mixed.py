@@ -8,6 +8,7 @@ silently omitted. This is a comparison workload, not browser emulation.
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
+from pathlib import Path
 import socket
 import time
 from bench_stream import BLOCK, exact, write_json
@@ -35,11 +36,16 @@ def probe(address, socks):
         assert exact(sock, 1024) == b'P' * 1024
 
 
-def download(address, seconds, socks):
+def download(address, seconds, socks, marker=None):
     with connect(address, socks) as sock:
         write_json(sock, {'direction': 'timed-download'})
         assert exact(sock, 1) == b'R'
         started = time.monotonic()
+        if marker:
+            temp = marker.with_suffix('.tmp')
+            temp.write_text(str(started))
+            temp.replace(marker)
+        bins = [0] * seconds
         deadline = started + seconds + 2
         count = measured = 0
         pending = bytearray()
@@ -55,14 +61,19 @@ def download(address, seconds, socks):
                 assert int.from_bytes(pending[:4], 'big') == len(BLOCK)
                 assert pending[4:] == BLOCK, 'payload mismatch'
                 count += len(BLOCK)
-                if time.monotonic()-started >= 2: measured += len(BLOCK)
+                elapsed = time.monotonic() - started - 2
+                if 0 <= elapsed < seconds:
+                    measured += len(BLOCK)
+                    bins[int(elapsed)] += len(BLOCK)
                 pending.clear()
         return {'bytes': count, 'measured_bytes': measured, 'mbps': measured*8/seconds/1e6,
+                'start': started, 'per_second_mbps': [n*8/1e6 for n in bins],
                 'integrity': True, 'omit_seconds': 2, 'partial_frame_bytes': len(pending)}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--start-marker', type=Path)
     parser.add_argument('--address', required=True)
     parser.add_argument('--socks', type=int)
     parser.add_argument('--seconds', type=int, default=10)
@@ -70,26 +81,28 @@ def main():
     parser.add_argument('--direction', choices=['download'], required=True)
     args = parser.parse_args()
     assert 1 <= args.flows <= 16 and 3 <= args.seconds <= 60
-    samples, failures = [], []
+    samples, failures, probes = [], [], []
     started = time.monotonic()
     with ThreadPoolExecutor(max_workers=args.flows) as pool:
-        bulk = [pool.submit(download, args.address, args.seconds, args.socks)
-                for _ in range(args.flows)]
+        bulk = [pool.submit(download, args.address, args.seconds, args.socks, args.start_marker if i == 0 else None)
+                for i in range(args.flows)]
         while not all(flow.done() for flow in bulk):
             before = time.monotonic()
             try:
                 probe(args.address, args.socks)
+                latency = (time.monotonic()-before)*1000
+                probes.append(dict(start=before, ms=latency))
                 if before-started >= 2:
-                    samples.append((time.monotonic()-before)*1000)
+                    samples.append(latency)
             except (OSError, EOFError, AssertionError) as error:
-                failures.append({'after_seconds': before-started, 'error': str(error)})
+                failures.append({'start': before, 'after_seconds': before-started, 'error': str(error)})
             time.sleep(.2)
         flows = [flow.result() for flow in bulk]
         result = {'mbps': sum(flow['mbps'] for flow in flows),
                   'bytes': sum(flow['bytes'] for flow in flows),
                   'measured_bytes': sum(flow['measured_bytes'] for flow in flows),
                   'integrity': all(flow['integrity'] for flow in flows),
-                  'bulk_flows': flows}
+                  'bulk_flows': flows, 'probes': probes}
     values = sorted(samples)
     def percentile(p):
         return values[min(len(values)-1, int((len(values)-1)*p))] if values else None

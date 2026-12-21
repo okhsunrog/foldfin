@@ -258,7 +258,10 @@ pub(crate) async fn bridge(
     status: Option<tokio::sync::watch::Sender<crate::stats::SessionState>>,
     policy: &crate::transport::PacketPolicy,
 ) -> Result<()> {
-    if policy.queue == crate::transport::QueuePolicy::Fair {
+    if matches!(
+        policy.queue,
+        crate::transport::QueuePolicy::Fair | crate::transport::QueuePolicy::Adaptive
+    ) {
         device.recv = fair::wrap(device.recv, policy);
     }
     let assignments: Vec<_> = config
@@ -295,10 +298,10 @@ async fn send_packets(
     let depth = match policy.queue {
         crate::transport::QueuePolicy::Throughput => OUTBOUND_BATCHES,
         crate::transport::QueuePolicy::Responsive => 4,
-        crate::transport::QueuePolicy::Fair => 1,
+        crate::transport::QueuePolicy::Fair | crate::transport::QueuePolicy::Adaptive => 1,
     };
     let (queued, mut batches) = tokio::sync::mpsc::channel(depth);
-    let mut pacer = crate::transport::Pacer::new(policy.vpn_rate_mbps);
+    let mut pacer = policy.pacer();
     let collect = collect_packets(recv, config, queued, counters, policy);
     let forward = async {
         loop {
@@ -812,7 +815,10 @@ pub(crate) async fn bridge_h3(
     let (mut output, mut input) = stream.split();
     let (sender, mut receiver) = packets;
     sender.require_vpn_mtu().await?;
-    if policy.queue == crate::transport::QueuePolicy::Fair {
+    if matches!(
+        policy.queue,
+        crate::transport::QueuePolicy::Fair | crate::transport::QueuePolicy::Adaptive
+    ) {
         device.recv = fair::wrap(device.recv, policy);
     }
     let assignments: Vec<_> = config
@@ -856,7 +862,7 @@ pub(crate) async fn bridge_h3(
         Err::<(), _>(anyhow::anyhow!("CONNECT-IP control stream closed"))
     };
     let upload = async {
-        let mut pacer = crate::transport::Pacer::new(policy.vpn_rate_mbps);
+        let mut pacer = policy.pacer();
         let mut buffer = vec![0; 65536];
         let mut work = 0;
         loop {

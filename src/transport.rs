@@ -1,6 +1,10 @@
 //! Per-carrier transport choices and opt-in measurements. No addresses,
 //! credentials or packet contents enter the observer.
+#[cfg(any(feature = "client", feature = "server"))]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{num::NonZeroU32, sync::Arc};
+#[cfg(any(feature = "client", feature = "server"))]
+mod adaptive;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
@@ -10,6 +14,8 @@ pub enum QueuePolicy {
     Responsive,
     /// Bound delay from competing inner VPN flows with a per-flow packet scheduler.
     Fair,
+    /// Fair scheduling with per-carrier feedback. The VPN rate becomes a ceiling.
+    Adaptive,
 }
 
 #[cfg(feature = "h3")]
@@ -33,7 +39,7 @@ pub struct TransportConfig {
     pub congestion: Congestion,
     /// Optional outbound CONNECT-IP pacing per tunnel in decimal Mbit/s.
     pub vpn_rate_mbps: Option<NonZeroU32>,
-    /// Called on the connection task every 500 ms. Must be nonblocking.
+    /// Called on the connection task every 500 ms (250 ms for adaptive pacing). Must be nonblocking.
     pub on_sample: Option<Arc<dyn Fn(TransportStats) + Send + Sync>>,
 }
 
@@ -65,6 +71,7 @@ pub struct TransportStats {
 )]
 pub enum TransportDetail {
     H2 {
+        acked_bytes: u64,
         rtt_var_us: u32,
         retransmissions: u32,
         unacked_segments: u32,
@@ -117,7 +124,9 @@ mod runtime {
             if let Some(callback) = self.on_sample.clone() {
                 use std::os::fd::AsFd;
                 match tcp.as_fd().try_clone_to_owned() {
-                    Ok(fd) => return Monitor::new(callback, move |id| tcp_info(&fd, id)),
+                    Ok(fd) => {
+                        return Monitor::new(self.queue, callback, move |id| tcp_info(&fd, id));
+                    }
                     Err(error) => tracing::warn!(%error, "TCP statistics unavailable"),
                 }
             }
@@ -134,14 +143,14 @@ mod runtime {
             // Sample before the first application datagram. Quinn reserves metadata
             // even for an empty queue, so the configured byte limit is too large.
             let limit = dgrams.send_buffer_space();
-            Monitor::new(callback, move |id| {
+            Monitor::new(self.queue, callback, move |id| {
                 Some(dgrams.snapshot(id, congestion, limit))
             })
         }
     }
 
     // The timer and any duplicate FD live only as long as the carrier driver.
-    // Disabling telemetry does not duplicate sockets or schedule timers.
+    // Only adaptive pacing and explicit observers request samples.
     #[derive(Default)]
     pub(crate) struct Monitor(Option<(tokio::time::Interval, Box<dyn Fn() + Send + Sync>)>);
     impl Monitor {
@@ -150,6 +159,7 @@ mod runtime {
             all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
         ))]
         fn new(
+            policy: QueuePolicy,
             callback: Arc<dyn Fn(TransportStats) + Send + Sync>,
             sample: impl Fn(u64) -> Option<TransportStats> + Send + Sync + 'static,
         ) -> Self {
@@ -159,7 +169,12 @@ mod runtime {
             };
             static NEXT: AtomicU64 = AtomicU64::new(1);
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let mut interval = tokio::time::interval(Duration::from_millis(500));
+            let mut interval =
+                tokio::time::interval(Duration::from_millis(if policy == QueuePolicy::Adaptive {
+                    250
+                } else {
+                    500
+                }));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             Self(Some((
                 interval,
@@ -215,6 +230,7 @@ mod runtime {
             rx_bytes: t.tcpi_bytes_received,
             queue: QueueStats::default(),
             detail: TransportDetail::H2 {
+                acked_bytes: t.tcpi_bytes_acked,
                 rtt_var_us: t.tcpi_rttvar,
                 retransmissions: t.tcpi_total_retrans,
                 unacked_segments: t.tcpi_unacked,
@@ -227,7 +243,7 @@ impl QueuePolicy {
     pub(crate) fn datagram_bytes(self) -> usize {
         match self {
             Self::Throughput => 1024 * 1024,
-            Self::Responsive | Self::Fair => 64 * 1024,
+            Self::Responsive | Self::Fair | Self::Adaptive => 64 * 1024,
         }
     }
 }
@@ -236,6 +252,7 @@ impl QueuePolicy {
 pub(crate) struct Pacer {
     next: tokio::time::Instant,
     rate: Option<NonZeroU32>,
+    dynamic: Option<Arc<AtomicU64>>,
 }
 
 #[cfg(any(feature = "client", feature = "server"))]
@@ -244,17 +261,28 @@ impl Pacer {
         Self {
             next: tokio::time::Instant::now(),
             rate,
+            dynamic: None,
         }
     }
     /// Permit a short burst to amortize timer wakeups. Idle time cannot build
     /// up a large credit and each direction owns its own clock.
     pub(crate) async fn wait(&mut self, bytes: usize) {
-        let Some(rate) = self.rate else { return };
+        let kbps = match &self.dynamic {
+            Some(rate) => rate.load(Ordering::Relaxed),
+            None => 0,
+        };
+        let kbps = if kbps > 0 {
+            kbps
+        } else if let Some(rate) = self.rate {
+            u64::from(rate.get()) * 1000
+        } else {
+            return;
+        };
         let now = tokio::time::Instant::now();
         if self.next > now + std::time::Duration::from_millis(2) {
             tokio::time::sleep_until(self.next).await;
         }
-        let nanos = (bytes as u64 * 8000).div_ceil(rate.get().into());
+        let nanos = (bytes as u64 * 8_000_000).div_ceil(kbps);
         // Allow a late wakeup to catch up by at most one timer quantum.
         if now.saturating_duration_since(self.next) > std::time::Duration::from_millis(2) {
             self.next = now;
@@ -267,6 +295,7 @@ impl Pacer {
 #[derive(Debug, Clone, Copy, Default)]
 #[cfg_attr(feature = "cli", derive(serde::Serialize))]
 pub struct QueueStats {
+    pub pacing_kbps: Option<u64>,
     pub submissions: u64,
     pub submission_wait_us: u64,
     pub max_submission_wait_us: u64,
@@ -281,6 +310,7 @@ pub(crate) struct PacketPolicy {
     pub queue: QueuePolicy,
     pub vpn_rate_mbps: Option<NonZeroU32>,
     stats: Option<Arc<std::sync::Mutex<QueueStats>>>,
+    dynamic: Option<Arc<AtomicU64>>,
 }
 
 #[cfg(any(feature = "client", feature = "server"))]
@@ -292,16 +322,57 @@ impl PacketPolicy {
             queue: policy.queue,
             vpn_rate_mbps: policy.vpn_rate_mbps,
             stats: None,
+            dynamic: None,
         };
-        if let Some(sink) = policy.on_sample.take() {
-            let stats = Arc::new(std::sync::Mutex::new(QueueStats::default()));
-            result.stats = Some(stats.clone());
+        let sink = policy.on_sample.take();
+        let adaptive = policy.queue == QueuePolicy::Adaptive;
+        if sink.is_some() || adaptive {
+            let stats = sink
+                .as_ref()
+                .map(|_| Arc::new(std::sync::Mutex::new(QueueStats::default())));
+            result.stats = stats.clone();
+            let fixed = policy
+                .vpn_rate_mbps
+                .map(|rate| u64::from(rate.get()) * 1000);
+            let ceiling = fixed.unwrap_or(10_000_000);
+            // A zero target means no telemetry yet. Platforms without TCP_INFO
+            // retain the explicit ceiling or unpaced fair scheduling.
+            result.dynamic = adaptive.then(|| Arc::new(AtomicU64::new(0)));
+            let controller = result
+                .dynamic
+                .clone()
+                .map(|rate| (rate, std::sync::Mutex::new(adaptive::Controller::default())));
             policy.on_sample = Some(Arc::new(move |mut sample| {
-                sample.queue = *stats.lock().unwrap();
-                sink(sample);
+                let mut pacing = fixed;
+                if let Some((target, controller)) = &controller {
+                    let previous = target.load(Ordering::Relaxed);
+                    let rate = if previous == 0 {
+                        adaptive::START_KBPS.min(ceiling)
+                    } else {
+                        previous
+                    };
+                    let next = controller.lock().unwrap().update(
+                        std::time::Instant::now(),
+                        &sample,
+                        rate,
+                        ceiling,
+                    );
+                    target.store(next, Ordering::Relaxed);
+                    pacing = Some(next);
+                }
+                if let (Some(sink), Some(stats)) = (&sink, &stats) {
+                    sample.queue = *stats.lock().unwrap();
+                    sample.queue.pacing_kbps = pacing;
+                    sink(sample);
+                }
             }));
         }
         result
+    }
+    pub(crate) fn pacer(&self) -> Pacer {
+        let mut pacer = Pacer::new(self.vpn_rate_mbps);
+        pacer.dynamic = self.dynamic.clone();
+        pacer
     }
     pub(crate) fn start(&self) -> Option<std::time::Instant> {
         self.stats.as_ref().map(|_| std::time::Instant::now())

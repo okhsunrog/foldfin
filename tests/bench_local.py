@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import secrets
 import signal
+import statistics
 import subprocess
 import tempfile
 import threading
@@ -25,13 +26,43 @@ def run(*command, **kwargs):
                           capture_output=True, text=True, **kwargs)
 
 
+def stage(text):
+    try:
+        rate, rtt, loss = map(float, text.split(':'))
+        if 0 < rate <= 10000 and 0 <= rtt <= 1000 and 0 <= loss <= 5:
+            return dict(rate=rate, rtt=rtt, loss=loss)
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError('expected Mbit/s:RTT_ms:loss_percent')
+
+
+def stage_results(stages, changes, data, seconds):
+    first = data['bulk_flows'][0]
+    start = first['start'] + 2
+    width = seconds // len(stages)
+    records = []
+    for i, config in enumerate(stages):
+        begin = start + i * width
+        end = begin + width
+        latency = sorted(p['ms'] for p in data['probes'] if begin <= p['start'] < end)
+        errors = sum(begin <= f['start'] < end for f in data['latency']['failures'])
+        rates = first['per_second_mbps'][i * width:(i + 1) * width]
+        records.append(dict(**config, offset=i * width, applied=changes[i],
+                            per_second_mbps=rates, mbps=sum(rates)/width,
+                            successes=len(latency), failures=errors,
+                            median_ms=statistics.median(latency) if latency else None))
+    return records
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, default=ROOT/'target/release/foldfin')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--h3', action='store_true', help='Use HTTP/3 on the outer path')
     parser.add_argument('--quic-cc', choices=['cubic', 'bbr'])
-    parser.add_argument('--queue', choices=['throughput', 'responsive', 'fair'])
+    parser.add_argument('--stages', type=stage, nargs='+', help='Equal mixed workload stages in Mbit/s:RTT_ms:loss_percent')
+    parser.add_argument('--netem-limit', type=int, default=100000, help='Maximum queued packets per direction')
+    parser.add_argument('--queue', choices=['throughput', 'responsive', 'fair', 'adaptive'])
     parser.add_argument('--vpn-rate-mbps', type=int)
     parser.add_argument('--transport-stats', action='store_true', help='Sample the outer transport on both endpoints')
     parser.add_argument('--seed', type=int, help='Seed packet loss independently per direction')
@@ -56,6 +87,14 @@ def main():
     parser.add_argument('--profiles', nargs='+', choices=['rustls'],
                         default=['rustls'])
     args = parser.parse_args()
+    if not 1 <= args.netem_limit <= 100000:
+        parser.error('invalid netem packet limit')
+    if args.stages:
+        if (args.workload != 'mixed' or args.flows != 1 or args.modes != ['tun']
+                or args.burst_loss or args.uplink_mbps or len(args.stages) < 2
+                or args.seconds % len(args.stages) or args.seconds // len(args.stages) < 2):
+            parser.error('stages require single-flow mixed TUN and equal durations >= 2 seconds')
+        args.rtt_ms, args.rate_mbps, args.loss_percent = (args.stages[0][k] for k in ('rtt','rate','loss'))
     if args.quic_cc and not args.h3:
         parser.error('--quic-cc requires --h3')
     if args.vpn_rate_mbps is not None and (args.vpn_rate_mbps < 1 or args.modes != ['tun']):
@@ -82,6 +121,7 @@ def main():
     if args.tcp_wmem_max is not None:
         assert 4*1024*1024 <= args.tcp_wmem_max <= 64*1024*1024
     binary = args.binary.resolve(strict=True)
+    args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=False)
     args.output.chmod(0o700)
     suffix = secrets.token_hex(4)
@@ -99,6 +139,7 @@ def main():
                    tun_queue=args.tun_queue, netem_placement=args.netem_placement,
                    tcp_wmem_max=args.tcp_wmem_max, kernel=os.uname().release,
                    rate_mbps=args.rate_mbps, offloads_disabled=args.disable_offloads, flows=args.flows)
+    summary.update(stages=args.stages, netem_limit=args.netem_limit)
     summary.update(quic_cc=args.quic_cc, queue=args.queue, vpn_rate_mbps=args.vpn_rate_mbps,
                    transport_stats=args.transport_stats, seed=args.seed, burst_loss=args.burst_loss,
                    uplink_mbps=args.uplink_mbps)
@@ -133,7 +174,16 @@ def main():
     def save():
         (args.output/'summary.json').write_text(json.dumps(summary, indent=2))
 
-    def transfer(cmd, name):
+    paths = []
+    def apply_stage(config):
+        for ns, dev, uplink in paths:
+            root('ip', 'netns', 'exec', ns, 'tc', 'qdisc', 'change', 'dev', dev,
+                 'root', 'netem', 'limit', args.netem_limit, 'delay', f"{config['rtt']/2}ms",
+                 'loss', 'random', f"{config['loss']}%",
+                 *(['seed', args.seed + int(uplink)] if args.seed else []),
+                 'rate', f"{config['rate']}mbit", timeout=5)
+
+    def transfer(cmd, name, changes):
         samples, sampling_errors, stopped = [], [], threading.Event()
         def sample():
             try:
@@ -145,6 +195,24 @@ def main():
                     stopped.wait(.5)
             except Exception as error:
                 sampling_errors.append(str(error))
+        def transition():
+            try:
+                while not marker.exists():
+                    if stopped.wait(.01): return
+                start = float(marker.read_text()) + 2
+                for i, stage in enumerate(args.stages[1:], 1):
+                    if stopped.wait(max(0, start + i*args.seconds/len(args.stages) - time.monotonic())):
+                        return
+                    apply_stage(stage)
+                    changes.append(time.monotonic()-start)
+            except Exception as error:
+                sampling_errors.append(str(error))
+
+        if args.stages:
+            marker = args.output/(name+'-start')
+            cmd.extend(['--start-marker', str(marker)])
+        changer = threading.Thread(target=transition) if args.stages else None
+        if changer: changer.start()
         thread = threading.Thread(target=sample, daemon=True) if args.telemetry else None
         if thread: thread.start()
         try:
@@ -152,6 +220,10 @@ def main():
                                   timeout=args.seconds+35)
         finally:
             stopped.set()
+            if changer:
+                changer.join()
+                if len(changes) != len(args.stages):
+                    sampling_errors.append('incomplete path transitions')
             if thread:
                 thread.join(timeout=12)
                 assert not thread.is_alive(), 'TCP sampler did not finish'
@@ -221,8 +293,9 @@ def main():
                     if args.burst_loss:
                         transition = 25 * args.loss_percent / (100 - args.loss_percent)
                         loss = ['gemodel', f'{transition:.7f}%', '25%', '100%', '0%']
+                    paths.append((ns, impaired, uplink))
                     root('ip', 'netns', 'exec', ns, 'tc', 'qdisc', 'add', 'dev', impaired,
-                         'root', 'netem', 'limit', '100000', 'delay', f'{args.rtt_ms/2}ms',
+                         'root', 'netem', 'limit', args.netem_limit, 'delay', f'{args.rtt_ms/2}ms',
                          'loss', *loss, *(['seed', args.seed + int(uplink)] if args.seed else []),
                          *(['rate', f'{rate}mbit'] if rate else []))
             endpoint = launch(server_ns, 'endpoint', *(['iperf3', '-s', '-p', '31991']
@@ -243,6 +316,8 @@ def main():
                      for repeat in range(args.repeats)]
             for profile, mode, repeat in cases:
                 label = profile if args.workload == 'iperf' or profile == 'direct' else mode+'-'+profile
+                if args.stages:
+                    apply_stage(args.stages[0])
                 server = client = None
                 if profile != 'direct':
                     server = launch(server_ns, label+f'-{repeat+1}-server', binary, 'server', *tuning, *(['--h3'] if args.h3 else []),
@@ -276,7 +351,8 @@ def main():
                             path = args.output/f'{label}-{repeat+1}-{side}.log'
                             logs[side] = path, path.stat().st_size
                     capture_start = time.time()
-                    result = transfer(cmd, name)
+                    changes = [0.0]
+                    result = transfer(cmd, name, changes)
                     capture_end = time.time()
                     (args.output/(name+'-stderr.log')).write_text(result.stderr)
                     try:
@@ -298,6 +374,8 @@ def main():
                               'mbps': data['mbps'] if args.workload in ['stream', 'mixed'] else data['end']['sum_received']['bits_per_second']/1e6,
                               'retransmits': None if args.workload in ['stream', 'mixed'] else data['end']['sum_sent'].get('retransmits')}
                     record.update(capture_start=capture_start, capture_end=capture_end)
+                    if args.stages:
+                        record['stages'] = stage_results(args.stages, changes, data, args.seconds)
                     if logs:
                         record['transport_samples'] = {}
                         for side, (path, offset) in logs.items():

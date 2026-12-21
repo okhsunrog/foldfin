@@ -51,6 +51,7 @@ struct Flow {
 
 #[derive(Default)]
 struct Queues {
+    adaptive: bool,
     flows: HashMap<Key, Flow>,
     ready: VecDeque<Key>,
     len: usize,
@@ -63,11 +64,18 @@ impl Queues {
         // Signal persistent congestion to bulk senders. Don't drop a fresh
         // burst solely because the application supplied it all in one poll.
         // Allow the sender to react before signalling the same queue again.
-        if queue.len() >= FLOW_TARGET
+        // Adaptive senders already back off on outer congestion. Repeated
+        // simultaneous inner TCP reductions can starve subsequent rate probes.
+        let (depth, interval) = if self.adaptive {
+            (256, Duration::from_millis(500))
+        } else {
+            (FLOW_TARGET, SIGNAL_INTERVAL)
+        };
+        if queue.len() >= depth
             && now.duration_since(queue[0].since) >= TARGET_DELAY
             && flow
                 .last_drop
-                .is_none_or(|last| now.duration_since(last) >= SIGNAL_INTERVAL)
+                .is_none_or(|last| now.duration_since(last) >= interval)
         {
             flow.last_drop = Some(now);
             return false;
@@ -107,7 +115,10 @@ pub(super) fn wrap(inner: Box<dyn PacketRecv>, policy: &PacketPolicy) -> Box<dyn
     Box::new(Reader {
         inner,
         policy: policy.clone(),
-        queues: Queues::default(),
+        queues: Queues {
+            adaptive: policy.queue == crate::transport::QueuePolicy::Adaptive,
+            ..Default::default()
+        },
         eof: false,
     })
 }

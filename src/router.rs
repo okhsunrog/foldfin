@@ -8,9 +8,10 @@ use crate::{
 use bytes::Bytes;
 use ipnet::IpNet;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     future::poll_fn,
     io,
+    net::IpAddr,
     sync::{Arc, Mutex},
     task::{Context, Poll, Waker},
 };
@@ -66,6 +67,7 @@ impl Queue {
     }
 }
 struct Peer {
+    activated: bool,
     identity: PeerId,
     config: vpn::Config,
     prefixes: Vec<IpNet>,
@@ -79,6 +81,7 @@ struct State {
     next: u64,
     peers: HashMap<u64, Peer>,
     active: HashMap<PeerId, u64>,
+    routes: BTreeMap<IpAddr, u64>,
     round_robin: VecDeque<u64>,
     input_waker: Option<Waker>,
     output_waker: Option<Waker>,
@@ -97,6 +100,19 @@ pub struct RouterStats {
     pub global_budget_drops: u64,
 }
 impl State {
+    fn destination(&self, src: IpAddr, dst: IpAddr) -> Option<u64> {
+        // Disjoint reservations across peers make the last prefix start <= dst
+        // the only possible owner. Nested prefixes belong to the same peer.
+        // The policy check rejects gaps and still enforces the source address.
+        let (_, &id) = self.routes.range(..=dst).next_back()?;
+        self.peers[&id].config.incoming(dst, src).then_some(id)
+    }
+    fn unindex(&mut self, id: u64) {
+        for prefix in &self.peers[&id].prefixes {
+            self.routes.remove(&prefix.network());
+        }
+    }
+
     fn reserve(&mut self, bytes: usize) {
         self.stats.queued_bytes += bytes;
         self.stats.peak_queued_bytes = self.stats.peak_queued_bytes.max(self.stats.queued_bytes);
@@ -283,6 +299,7 @@ impl PacketDeviceFactory for Factory {
         state.peers.insert(
             id,
             Peer {
+                activated: false,
                 identity: self.identity.clone(),
                 config: self.config.clone(),
                 prefixes,
@@ -293,7 +310,6 @@ impl PacketDeviceFactory for Factory {
         let registration = Arc::new(Registration {
             shared: self.shared.clone(),
             id,
-            activated: Mutex::new(false),
         });
         Ok(PacketDevice::new(
             Reader(registration.clone()),
@@ -304,14 +320,9 @@ impl PacketDeviceFactory for Factory {
 struct Registration {
     shared: Shared,
     id: u64,
-    activated: Mutex<bool>,
 }
 impl Registration {
-    fn activate(&self) -> io::Result<()> {
-        let mut activated = self
-            .activated
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fn active_state(&self) -> io::Result<std::sync::MutexGuard<'_, State>> {
         let mut state = self
             .shared
             .lock()
@@ -319,30 +330,37 @@ impl Registration {
         if state.closed {
             return Err(closed());
         }
-        let identity = state
-            .peers
-            .get(&self.id)
-            .ok_or_else(closed)?
-            .identity
-            .clone();
-        if !*activated {
-            if let Some(old) = state.active.insert(identity.clone(), self.id) {
-                state.round_robin.retain(|id| *id != old);
-                state.clear_peer(old);
+        let peer = state.peers.get(&self.id).ok_or_else(closed)?;
+        if peer.activated {
+            if state.active.get(&peer.identity) != Some(&self.id) {
+                return Err(closed());
             }
-            state.round_robin.push_back(self.id);
-            if let Some(waker) = state.output_waker.take() {
-                waker.wake();
-            }
-            *activated = true;
-            if let Some(waker) = state.input_waker.take() {
-                waker.wake();
-            }
+            return Ok(state);
         }
-        if state.active.get(&identity) != Some(&self.id) {
+        // An older inert registration may be polled after its successor.
+        if state
+            .active
+            .get(&peer.identity)
+            .is_some_and(|id| *id > self.id)
+        {
             return Err(closed());
         }
-        Ok(())
+        let identity = peer.identity.clone();
+        if let Some(old) = state.active.insert(identity, self.id) {
+            state.unindex(old);
+            state.round_robin.retain(|id| *id != old);
+            state.clear_peer(old);
+        }
+        let State { routes, peers, .. } = &mut *state;
+        let peer = peers.get_mut(&self.id).unwrap();
+        peer.activated = true;
+        for prefix in &peer.prefixes {
+            routes.insert(prefix.network(), self.id);
+        }
+        if let Some(waker) = state.output_waker.take() {
+            waker.wake();
+        }
+        Ok(state)
     }
 }
 impl Drop for Registration {
@@ -352,11 +370,16 @@ impl Drop for Registration {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.clear_peer(self.id);
-        if let Some(peer) = state.peers.remove(&self.id)
-            && state.active.get(&peer.identity) == Some(&self.id)
+        if state
+            .peers
+            .get(&self.id)
+            .is_some_and(|peer| state.active.get(&peer.identity) == Some(&self.id))
         {
-            state.active.remove(&peer.identity);
+            state.unindex(self.id);
+            let identity = state.peers[&self.id].identity.clone();
+            state.active.remove(&identity);
         }
+        state.peers.remove(&self.id);
         state.round_robin.retain(|id| *id != self.id);
         if let Some(waker) = state.output_waker.take() {
             waker.wake();
@@ -366,55 +389,43 @@ impl Drop for Registration {
 struct Reader(Arc<Registration>);
 impl PacketRecv for Reader {
     fn poll_recv(&mut self, cx: &mut Context<'_>, buffer: &mut [u8]) -> Poll<io::Result<usize>> {
-        self.0.activate()?;
-        let mut state = self
-            .0
-            .shared
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.closed
-            || !state
-                .peers
-                .get(&self.0.id)
-                .is_some_and(|p| state.active.get(&p.identity) == Some(&self.0.id))
-        {
-            return Poll::Ready(Err(closed()));
+        match self.read(Some(cx.waker()), buffer)? {
+            Some(n) => Poll::Ready(Ok(n)),
+            None => Poll::Pending,
         }
+    }
+    fn try_recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<usize>> {
+        self.read(None, buffer)
+    }
+}
+
+impl Reader {
+    fn read(&self, waker: Option<&Waker>, buffer: &mut [u8]) -> io::Result<Option<usize>> {
+        let mut state = self.0.active_state()?;
         let queue = &mut state.peers.get_mut(&self.0.id).ok_or_else(closed)?.outbound;
         if let Some(packet) = queue.packets.front() {
             if packet.len() > buffer.len() {
-                return Poll::Ready(Err(io::Error::new(
+                return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "packet receive buffer too small",
-                )));
+                ));
             }
             let packet = queue.pop().unwrap();
             buffer[..packet.len()].copy_from_slice(&packet);
             state.release(packet.len());
-            Poll::Ready(Ok(packet.len()))
+            Ok(Some(packet.len()))
         } else {
-            queue.reader = Some(cx.waker().clone());
-            Poll::Pending
+            if let Some(waker) = waker {
+                queue.reader = Some(waker.clone());
+            }
+            Ok(None)
         }
     }
 }
 struct Writer(Arc<Registration>);
 impl PacketSend for Writer {
     fn poll_send(&mut self, cx: &mut Context<'_>, packet: &[u8]) -> Poll<io::Result<()>> {
-        self.0.activate()?;
-        let mut state = self
-            .0
-            .shared
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.closed
-            || !state
-                .peers
-                .get(&self.0.id)
-                .is_some_and(|p| state.active.get(&p.identity) == Some(&self.0.id))
-        {
-            return Poll::Ready(Err(closed()));
-        }
+        let mut state = self.0.active_state()?;
         let limit = state.config.per_peer_queue_bytes;
         let peer = state.peers.get_mut(&self.0.id).ok_or_else(closed)?;
         if !vpn::addresses(packet).is_some_and(|(src, dst)| peer.config.incoming(src, dst)) {
@@ -444,6 +455,10 @@ impl PacketSend for Writer {
             state.budget_waiters.insert(self.0.id, cx.waker().clone());
             return Poll::Pending;
         }
+        // A peer appears exactly once while it has packets to write.
+        if state.peers[&self.0.id].inbound.packets.is_empty() {
+            state.round_robin.push_back(self.0.id);
+        }
         state.budget_waiters.remove(&self.0.id);
         state
             .peers
@@ -471,13 +486,8 @@ async fn run(mut device: PacketDevice, shared: Shared) -> io::Result<()> {
                 let mut state = shared
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let selected = vpn::addresses(&buffer[..length]).and_then(|(src, dst)| {
-                    state
-                        .active
-                        .values()
-                        .copied()
-                        .find(|id| state.peers[id].config.incoming(dst, src))
-                });
+                let selected = vpn::addresses(&buffer[..length])
+                    .and_then(|(src, dst)| state.destination(src, dst));
                 if let Some(id) = selected {
                     let global_full = length
                         > state
@@ -513,6 +523,7 @@ async fn run(mut device: PacketDevice, shared: Shared) -> io::Result<()> {
         }
     };
     let inbound = async {
+        let mut work = 0;
         loop {
             let (id, packet) = poll_fn(|cx| {
                 let mut state = shared
@@ -521,13 +532,14 @@ async fn run(mut device: PacketDevice, shared: Shared) -> io::Result<()> {
                 if state.closed {
                     return Poll::Ready(Err(closed()));
                 }
-                for _ in 0..state.round_robin.len() {
-                    let id = state.round_robin.pop_front().unwrap();
-                    state.round_robin.push_back(id);
-                    if let Some(packet) = state.peers.get_mut(&id).unwrap().inbound.pop() {
-                        state.release(packet.len());
-                        return Poll::Ready(Ok((id, packet)));
+                if let Some(id) = state.round_robin.pop_front() {
+                    let queue = &mut state.peers.get_mut(&id).unwrap().inbound;
+                    let packet = queue.pop().expect("only nonempty queues are scheduled");
+                    if !queue.packets.is_empty() {
+                        state.round_robin.push_back(id);
                     }
+                    state.release(packet.len());
+                    return Poll::Ready(Ok((id, packet)));
                 }
                 state.input_waker = Some(cx.waker().clone());
                 Poll::Pending
@@ -551,7 +563,11 @@ async fn run(mut device: PacketDevice, shared: Shared) -> io::Result<()> {
                 result
             })
             .await?;
-            tokio::task::yield_now().await;
+            work += 1;
+            if work == 32 {
+                work = 0;
+                tokio::task::yield_now().await;
+            }
         }
         #[allow(unreachable_code)]
         Ok::<(), io::Error>(())
@@ -638,5 +654,43 @@ mod tests {
         assert_eq!(shared.lock().unwrap().stats.queued_bytes, 1500);
         drop(replacement);
         assert_eq!(shared.lock().unwrap().stats.queued_bytes, 0);
+    }
+    #[test]
+    fn route_index_preserves_policy_across_replacement_and_nested_prefixes() {
+        let shared = Arc::new(Mutex::new(State::default()));
+        let mut a = factory(&shared, "site", 1);
+        a.config.peer_routes = vec![
+            "198.19.0.0/24".parse().unwrap(),
+            "198.19.0.64/28".parse().unwrap(),
+            "2001:db8:1::/64".parse().unwrap(),
+        ];
+        a.config.local.push("2001:db8::10".parse().unwrap());
+        a.config.peer.push("2001:db8::1".parse().unwrap());
+        let mut old = a.open().unwrap();
+        assert_eq!(old.recv.try_recv(&mut [0; 1500]).unwrap(), None);
+        let lookup = |src: &str, dst: &str| {
+            shared
+                .lock()
+                .unwrap()
+                .destination(src.parse().unwrap(), dst.parse().unwrap())
+        };
+        let src = "198.18.0.10";
+        assert_eq!(lookup(src, "198.19.0.65"), Some(1));
+        assert_eq!(lookup(src, "198.19.0.253"), Some(1));
+        assert_eq!(lookup(src, "198.19.1.1"), None);
+        assert_eq!(lookup("198.18.0.12", "198.19.0.65"), None);
+        assert_eq!(lookup("2001:db8::10", "2001:db8:1::a"), Some(1));
+        let mut late = a.open().unwrap();
+        let mut replacement = factory(&shared, "site", 2).open().unwrap();
+        assert_eq!(lookup(src, "198.18.0.1"), Some(1));
+        assert_eq!(replacement.recv.try_recv(&mut [0; 1500]).unwrap(), None);
+        assert!(old.recv.try_recv(&mut [0; 1500]).is_err());
+        assert!(late.recv.try_recv(&mut [0; 1500]).is_err());
+        drop(old);
+        assert_eq!(lookup(src, "198.19.0.65"), None);
+        assert_eq!(lookup("2001:db8::10", "2001:db8:1::a"), None);
+        assert_eq!(lookup(src, "198.18.0.2"), Some(3));
+        drop(replacement);
+        assert!(shared.lock().unwrap().routes.is_empty());
     }
 }

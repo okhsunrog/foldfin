@@ -218,6 +218,14 @@ def main():
                 client_args = [binaries/'client', '--server', '192.0.2.2:8443', '--server-name', 'localhost', '--ca', cert,
                     '--tun', 'ffvpn0', '--vpn-local', '198.18.0.1,fd42:6d69:6d69::1', '--vpn-peer', '198.18.0.2,fd42:6d69:6d69::2']
                 if args.routed: client_args += ['--vpn-peer-routes', '198.19.0.0/24,fd42:6d69:6c61::/64']
+                if args.h3:
+                    # Reject an oversized device before it can take the static slot.
+                    privileged('ip', '-n', client_ns, 'link', 'set', 'ffvpn0', 'mtu', '1500')
+                    with open(tmp/'mtu.log', 'w+') as mtu_log:
+                        oversized = launch(client_ns, mtu_log, *client_args)
+                        assert oversized.wait(timeout=10) != 0
+                        assert 'MTU 1500 exceeds transport maximum 1280' in (tmp/'mtu.log').read_text()
+                    privileged('ip', '-n', client_ns, 'link', 'set', 'ffvpn0', 'mtu', '1280')
                 client = launch(client_ns, client_log, *client_args)
                 wait_log(tmp/'client.log', 'CONNECT-IP ready', client)
                 wait_log(tmp/'client.log', 'configuration confirmed', client)

@@ -212,8 +212,8 @@ pub fn advertise(config: &Config) -> Bytes {
 pub struct State {
     assigned: Vec<IpNet>,
     routes: Vec<Route>,
-    saw_assign: bool,
-    saw_routes: bool,
+    addresses_ready: bool,
+    routes_ready: bool,
     pending_requests: std::collections::HashMap<u64, IpNet>,
     issued_requests: std::collections::HashSet<u64>,
     seen_requests: std::collections::HashSet<u64>,
@@ -229,8 +229,10 @@ impl State {
     pub fn routes(&self) -> &[Route] {
         &self.routes
     }
+    /// The static endpoints of every configured family must be usable.
+    /// Additional routed prefixes are an allowlist and can be withdrawn.
     pub fn confirmed(&self) -> bool {
-        self.saw_assign && self.saw_routes
+        self.addresses_ready && self.routes_ready
     }
     /// Register outgoing IDs before sending. This does not dynamically reconfigure host addresses.
     pub fn request(&mut self, entries: &[Assignment]) -> Result<Bytes> {
@@ -306,7 +308,11 @@ impl State {
                     self.pending_requests.remove(&id);
                 }
                 self.assigned = assigned;
-                self.saw_assign = true;
+                self.addresses_ready = !config.local.is_empty()
+                    && config
+                        .local
+                        .iter()
+                        .all(|ip| self.assigned.contains(&IpNet::from(*ip)));
             }
             Event::Routes(routes) => {
                 ensure!(
@@ -323,7 +329,12 @@ impl State {
                     "advertised route outside configured peer prefixes or unsupported protocol scope"
                 );
                 self.routes = routes;
-                self.saw_routes = true;
+                self.routes_ready = !config.peer.is_empty()
+                    && config.peer.iter().all(|ip| {
+                        self.routes
+                            .iter()
+                            .any(|route| route.start <= *ip && *ip <= route.end)
+                    });
             }
             Event::Request(entries) => {
                 let mut assignments: Vec<_> = config
@@ -439,6 +450,49 @@ mod tests {
         duplicate.extend_from_slice(&route);
         assert!(decode(3, &duplicate, |_| Ok(())).is_err());
     }
+    #[test]
+    fn confirmation_requires_both_families_and_tracks_withdrawals() {
+        let mut cfg = config();
+        cfg.local.push("2001:db8::1".parse().unwrap());
+        cfg.peer.push("2001:db8::2".parse().unwrap());
+        let mut state = State::new();
+        state.apply(Event::Assign(vec![]), &cfg).unwrap();
+        state.apply(Event::Routes(vec![]), &cfg).unwrap();
+        assert!(!state.confirmed());
+        let assign: Vec<_> = cfg
+            .local
+            .iter()
+            .map(|ip| Assignment {
+                id: 0,
+                prefix: IpNet::from(*ip),
+            })
+            .collect();
+        let routes: Vec<_> = cfg
+            .peer
+            .iter()
+            .map(|ip| Route {
+                start: *ip,
+                end: *ip,
+                protocol: 0,
+            })
+            .collect();
+        state.apply(Event::Assign(assign.clone()), &cfg).unwrap();
+        state
+            .apply(Event::Routes(routes[..1].to_vec()), &cfg)
+            .unwrap();
+        assert!(!state.confirmed());
+        state.apply(Event::Routes(routes.clone()), &cfg).unwrap();
+        assert!(state.confirmed());
+        state.apply(Event::Routes(vec![]), &cfg).unwrap();
+        assert!(!state.confirmed());
+        state.apply(Event::Routes(routes), &cfg).unwrap();
+        assert!(state.confirmed());
+        state
+            .apply(Event::Assign(assign[1..].to_vec()), &cfg)
+            .unwrap();
+        assert!(!state.confirmed());
+    }
+
     #[test]
     fn route_policy_and_withdrawal() {
         let config = config();

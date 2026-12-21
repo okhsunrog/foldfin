@@ -27,6 +27,8 @@ mod h2_window;
 pub mod h3_client;
 #[cfg(feature = "h3")]
 pub mod h3_packets;
+#[cfg(all(feature = "h3", any(feature = "client", feature = "server")))]
+mod h3_probe;
 #[cfg(feature = "h3")]
 pub mod h3_transport;
 pub mod packet;

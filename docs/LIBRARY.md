@@ -70,7 +70,46 @@ was watching. `closed()` waits without detaching the runner. `stop().await`
 cancels and joins it, drops both packet endpoints and returns a failure if the
 runner had already failed. Dropping the tunnel aborts it as a fallback.
 VPN counters count accepted IP packets, excluding control capsules and framing.
-The prototype still has a fixed maximum packet size/MTU of 1500.
+`Carrier::vpn_mtu()` gives the maximum inner packet size, 1500 bytes for H2 and
+1280 for H3. The Linux CLI checks the prepared interface before using it. A dual
+listener with a shared TUN must support the smaller limit. An embedding host
+owns the device MTU, including any changes during recovery. Check
+`TrafficStats::mtu_drops` for drops at the packet bridge. This new public field
+also needs to be supplied by callers constructing the struct with a literal.
+
+A configuration is confirmed when all provisioned local endpoint addresses are
+assigned and the advertised routes cover every peer endpoint. Extra prefixes
+remain an allowlist. A withdrawal of an endpoint returns the tunnel to
+`AwaitingConfiguration` and the session to `Recovering`. The client closes the
+tunnel after 15 seconds without confirmation, including after a withdrawal.
+Network resets during TLS setup can permit retry. Failed certificate validation,
+HTTP denial and unclassified protocol errors remain terminal.
+
+## H3 datagram checks
+
+The client offers `foldfin-datagram-probe: 2` on CONNECT-IP. An accepting server
+confirms the same field after admission. This registers client-allocated context 2
+on that request under [RFC 9484 §5](https://www.rfc-editor.org/rfc/rfc9484#section-5).
+The client sends a 1280-byte datagram containing an eight-byte big-endian sequence
+number followed by zero padding. The server echoes the same payload on context 2,
+with a burst of two and a sustained limit of ten per second per request. Only the
+authenticated client initiates probes. Context 0 carries ordinary IP packets.
+Probe traffic stays out of the TUN, IP counters and the peer packet queue.
+
+The client checks the full-size path during preparation, on explicit probes and
+every 30 seconds while the tunnel is running. It retries the same sequence after
+400, 600 and 900 ms and waits a final 1500 ms. A timeout ends that tunnel and
+allows the host to try another transport. A host deadline may end an attempt
+earlier. The check adds a round trip at setup. A peer without the extension
+keeps the previous capacity monitor and HEAD liveness check. The extension tests
+bidirectional datagram delivery to the proxy. OS DNS, forwarding, internet
+access and transport selection remain host responsibilities.
+
+The CLI requests 4 MiB UDP socket buffers subject to OS limits. Embedders can
+opt in with `h3_transport::tune_udp_socket` before handing over the socket.
+The packet bridge waits for space in Quinn's bounded send queue. Datagram loss
+remains possible. H3 stream writes immediately poll the accepted data, and a
+subsequent read can advance a buffered write without requiring a FIN.
 
 ## Packet IO and FD ownership
 
@@ -122,9 +161,10 @@ The shared slot still guards packet-device ownership across credential changes.
 The CLI retains one configured bearer token and one static VPN session. A multi-peer
 host starts one `router::Router` with its prepared packet device and obtains isolated
 factories with `Router::peer(PeerId, vpn::Config)`. The router reserves disjoint
-source prefixes, activates admitted generations on packet polling, and bounds each
-peer's queues. Do not attach competing readers to one named TUN by increasing the
-semaphore. Public source IP is never an identity or a grant key.
+source prefixes and indexes their starts when admitted generations begin polling.
+It checks source and destination before delivery. Only peers with queued inbound
+packets enter the round-robin schedule. Do not attach competing readers to one
+named TUN by increasing the semaphore. Public source IP is never an identity or a grant key.
 
 Supervise `Router::closed()` alongside listeners and control-plane synchronization.
 It is cancellation-safe and wakes on IO failure, panic or stop. `Router::stop()`
@@ -173,20 +213,15 @@ The normal client advertises 32 MiB stream and connection receive windows per
 carrier. Capacity release follows consumption: a blocked
 TCP or packet-device writer does not release the corresponding receive credit.
 
-The server advertises a 32 MiB stream window. Connection receive credit starts
-with the standard 65,535 bytes plus up to 32 MiB reserved from a shared 128 MiB
-extra-credit pool. All clones of a Server share that pool; separate Server
-instances have separate pools. The existing 128-connection limit bounds total
-connection DATA credit below 136 MiB per instance. This is not a whole-process
-RSS limit: frame/header overhead, TLS, socket buffers and application memory are
-separate. No receive allocation is sized from a peer-supplied capsule length.
-
-Reservations are held through connection and stream teardown. An exhausted
-pool falls back to the base window without rejecting a connection. Reservations
-are made after TLS and before HTTP authorization, remain with idle carriers,
-and are not redistributed to existing carriers when others close. This is a
-bounded prototype policy, not per-user fairness or protection from slot abuse.
-Authorization, connection counts and deadlines retain their existing behavior.
+The server advertises a 32 MiB stream window. Each of at most 128 connections
+starts with a 512 KiB connection window. After the first valid grant, each
+connection can wait for progressively larger windows while continuing to serve
+requests. Up to 16 reach 1.5 MiB, four of those can reach 6.5 MiB and one can
+reach 32 MiB. The maximum aggregate DATA credit is 125.5 MiB per server
+(64 + 16 + 20 + 25.5 MiB). TLS, headers, socket buffers and application memory
+are additional. Idle connections retain advertised credit until teardown.
+Released slots promote waiting connections without requiring a reconnect.
+The policy bounds aggregate credit but does not guarantee equal bandwidth.
 
 Window tuning does not remove outer TCP head-of-line blocking, TCP-over-TCP
 effects, socket-buffer limits or CPU costs. See [the performance plan](PERFORMANCE-PLAN.md)
@@ -194,18 +229,20 @@ and [measurements](BENCHMARK-2026-10-12.md).
 
 ## Packet bursts and outbound buffering
 
-CONNECT-IP owns a bounded queue of 64 packet batches per session. Each batch
+H2 CONNECT-IP owns a bounded queue of 64 packet batches per session. Each batch
 has at most 32 packets and less than `CHUNK + MTU + 8` bytes including conservative
 framing allowance: roughly 1.1 MiB maximum queued payload, excluding metadata,
 scratch buffers and H2/TLS/socket memory. A full queue stops device reads.
-This does not guarantee kernel TUN backpressure or prevent driver drops.
+On Linux the named TUN adapter requests driver backpressure when advertised
+by the kernel. It needs a queueing discipline on the prepared interface to be
+effective. Packets can still drop. Existing owned FDs retain their original flags.
 
 Device collection and H2 forwarding are borrowed futures inside the bridge;
 there is no detached pump task. Cancellation drops both and retains the existing
-packet-endpoint teardown. Collection validates static address/prefix policy;
-serialization checks current negotiated assignments/routes again, so a queued
-packet can be discarded after route withdrawal. Control responses take priority
-over the next batch; an in-progress H2 send is not preempted.
+packet-endpoint teardown. Collection validates static policy and encodes
+directly into a batch. Forwarding checks the latest assignments and routes, compacting that
+buffer in place when queued packets are no longer permitted. Control responses
+take priority over the next batch. An in-progress H2 send is not preempted.
 
 Inbound delivery yields cooperatively after 32 packets or four DATA frames,
 allowing outbound ACK/data reads during a continuously ready receive burst.

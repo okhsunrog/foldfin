@@ -93,7 +93,13 @@ impl Client {
         )
         .await
         .map_err(|_| Error::Timeout("TLS handshake"))?
-        .map_err(|e| Error::Tls(e.into()))?;
+        .map_err(|e| {
+            if Error::retryable_io(&e) {
+                Error::Io(e)
+            } else {
+                Error::Tls(e.into())
+            }
+        })?;
         if tls.get_ref().1.alpn_protocol() != Some(b"h2".as_slice()) {
             return Err(Error::Unsupported("server did not negotiate h2"));
         }
@@ -376,6 +382,7 @@ impl PreparedVpn {
             );
             let result = tokio::select! {
                 result = bridge => result.map_err(Error::from),
+                result = configuration_deadline(publish.subscribe()) => result,
                 _ = async { while matches!(*carrier.borrow_and_update(), SessionState::Running) { if carrier.changed().await.is_err() { break; } } } => Err(Error::Closed),
             };
             publish.send_replace(match &result {
@@ -392,6 +399,24 @@ impl PreparedVpn {
             state,
             counters,
         }
+    }
+}
+
+/// Bound both initial configuration and any later endpoint withdrawal.
+pub(crate) async fn configuration_deadline(mut state: watch::Receiver<SessionState>) -> Result<()> {
+    loop {
+        let waiting = matches!(
+            *state.borrow_and_update(),
+            SessionState::AwaitingConfiguration
+        );
+        if waiting {
+            timeout(crate::DEADLINE, state.changed())
+                .await
+                .map_err(|_| Error::Timeout("CONNECT-IP configuration"))?
+        } else {
+            state.changed().await
+        }
+        .map_err(|_| Error::Closed)?;
     }
 }
 
@@ -472,6 +497,30 @@ async fn stop_driver(driver: &tokio::sync::Mutex<Option<JoinHandle<()>>>) {
 #[cfg(test)]
 mod lifecycle_tests {
     use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn deadline_applies_before_confirmation_and_restarts_after_withdrawal() {
+        let (_hold, state) = watch::channel(SessionState::AwaitingConfiguration);
+        assert!(matches!(
+            configuration_deadline(state).await,
+            Err(Error::Timeout(_))
+        ));
+
+        let (publish, state) = watch::channel(SessionState::Running);
+        let guard = tokio::spawn(configuration_deadline(state));
+        tokio::task::yield_now().await;
+        tokio::time::advance(crate::DEADLINE * 2).await;
+        assert!(!guard.is_finished());
+        publish.send_replace(SessionState::AwaitingConfiguration);
+        tokio::task::yield_now().await;
+        tokio::time::advance(crate::DEADLINE / 2).await;
+        publish.send_replace(SessionState::Running);
+        tokio::task::yield_now().await;
+        tokio::time::advance(crate::DEADLINE * 2).await;
+        assert!(!guard.is_finished());
+        publish.send_replace(SessionState::AwaitingConfiguration);
+        assert!(matches!(guard.await.unwrap(), Err(Error::Timeout(_))));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_and_cancelled_stop_wait_for_driver_teardown() {
         struct Held(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);

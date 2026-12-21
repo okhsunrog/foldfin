@@ -11,6 +11,20 @@ use tokio::task::JoinHandle;
 
 const QUEUE_BYTES: usize = 1024 * 1024;
 
+/// Optional host-side tuning for short UDP bursts. Leave larger buffers and
+/// global defaults alone. The OS can cap the requested value.
+pub fn tune_udp_socket(socket: &UdpSocket) -> std::io::Result<()> {
+    let socket = socket2::SockRef::from(socket);
+    let target = 4 * 1024 * 1024;
+    if socket.recv_buffer_size()? < target {
+        socket.set_recv_buffer_size(target)?;
+    }
+    if socket.send_buffer_size()? < target {
+        socket.set_send_buffer_size(target)?;
+    }
+    Ok(())
+}
+
 fn protocol(error: impl std::error::Error + Send + Sync + 'static) -> Error {
     Error::Protocol(anyhow::Error::new(error))
 }
@@ -261,6 +275,19 @@ impl Drop for Client {
     }
 }
 
+fn encode_datagram(stream: u64, context: u8, payload: &[u8]) -> Result<Bytes> {
+    debug_assert!(context < 64);
+    if !stream.is_multiple_of(4) {
+        return Err(Error::InvalidConfig("not a client request stream".into()));
+    }
+    let id = h3::quic::StreamId::try_from(stream)
+        .map_err(|_| Error::InvalidConfig("invalid stream ID".into()))?;
+    let prefix = [context];
+    let mut data =
+        h3_datagram::datagram::Datagram::new(id, prefix.as_slice().chain(payload)).encode();
+    Ok(data.copy_to_bytes(data.remaining()))
+}
+
 /// One receive owner per connection; dispatch by stream ID before delivering to sessions.
 #[derive(Clone)]
 pub struct Datagrams(quinn::Connection);
@@ -294,40 +321,46 @@ impl Datagrams {
         Ok(())
     }
     pub fn send(&self, stream: u64, payload: Bytes) -> Result<()> {
-        if !stream.is_multiple_of(4) {
-            return Err(Error::InvalidConfig("not a client request stream".into()));
-        }
+        self.send_context(stream, 0, payload)
+    }
+    pub(crate) fn send_context(&self, stream: u64, context: u8, payload: Bytes) -> Result<()> {
         self.require_mtu(stream, payload.len())?;
-        let id = h3::quic::StreamId::try_from(stream)
-            .map_err(|_| Error::InvalidConfig("invalid stream ID".into()))?;
-        let mut data =
-            h3_datagram::datagram::Datagram::new(id, Bytes::from_static(&[0]).chain(payload))
-                .encode();
         self.0
-            .send_datagram(data.copy_to_bytes(data.remaining()))
+            .send_datagram(encode_datagram(stream, context, &payload)?)
             .map_err(protocol)
     }
+
+    #[cfg(any(feature = "client", feature = "server"))]
+    pub(crate) async fn send_packet(&self, stream: u64, packet: &[u8]) -> Result<()> {
+        self.require_mtu(stream, crate::vpn::H3_MTU.max(packet.len()))?;
+        // Wait for Quinn's bounded queue instead of evicting an earlier inner
+        // TCP segment. This future is cancelled with the packet bridge.
+        self.0
+            .send_datagram_wait(encode_datagram(stream, 0, packet)?)
+            .await
+            .map_err(protocol)
+    }
+
     pub async fn recv(&mut self) -> Result<(u64, Bytes)> {
+        loop {
+            let (stream, context, data) = self.recv_context().await?;
+            if context == 0 {
+                return Ok((stream, data));
+            }
+        }
+    }
+    pub(crate) async fn recv_context(&mut self) -> Result<(u64, u64, Bytes)> {
         loop {
             let data = self.0.read_datagram().await.map_err(protocol)?;
             let datagram = h3_datagram::datagram::Datagram::decode(data)
                 .map_err(|_| Error::Protocol(anyhow::anyhow!("invalid HTTP datagram")))?;
             let stream = datagram.stream_id().into_inner();
             let mut payload = datagram.into_payload();
-            // Context zero is encoded as a QUIC varint, not necessarily one byte.
-            if payload.is_empty() {
+            let Some((context, width)) = crate::vpn::varint(&payload) else {
                 continue;
-            }
-            let width = 1 << (payload[0] >> 6);
-            if payload.len() < width {
-                continue;
-            }
-            let zero = payload[0] & 0x3f == 0 && payload[1..width].iter().all(|b| *b == 0);
-            if !zero {
-                continue;
-            }
+            };
             payload.advance(width);
-            return Ok((stream, payload));
+            return Ok((stream, context, payload));
         }
     }
 }

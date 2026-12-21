@@ -54,6 +54,13 @@ impl Client {
     }
     pub async fn probe(&self) -> Result<()> {
         timeout(crate::DEADLINE, async {
+            let probes = self.0.packets.lock().await.probes();
+            if !probes.is_empty() {
+                for probe in probes {
+                    probe.check().await?;
+                }
+                return Ok(());
+            }
             let request = http::Request::builder()
                 .method("HEAD")
                 .uri(format!("https://{}/", self.0.config.authority))
@@ -101,6 +108,7 @@ impl Client {
                 .uri(format!("https://{}{}", self.0.config.authority, vpn::PATH))
                 .header("authorization", self.0.config.credential.header())
                 .header("capsule-protocol", "?1")
+                .header(crate::h3_probe::HEADER, crate::h3_probe::VALUE)
                 .body(())
                 .map_err(|e| Error::InvalidConfig(e.to_string()))?;
             let mut stream = self
@@ -124,7 +132,15 @@ impl Client {
                 return Err(Error::Unsupported("invalid capsule negotiation"));
             }
             packets.0.require_vpn_mtu().await?;
+            let probe = if crate::h3_probe::enabled(response.headers()) {
+                let probe = self.0.packets.lock().await.enable_probe(stream.id())?;
+                probe.check().await?;
+                Some(probe)
+            } else {
+                None // Older peers only support carrier liveness checks.
+            };
             Ok(PreparedVpn {
+                probe,
                 client: self.clone(),
                 config,
                 stream,
@@ -136,6 +152,7 @@ impl Client {
     }
 }
 pub struct PreparedVpn {
+    probe: Option<Arc<crate::h3_probe::Probe>>,
     client: Client,
     config: vpn::Config,
     stream: h3_transport::Stream,
@@ -149,16 +166,24 @@ impl PreparedVpn {
         let status = publish.clone();
         let task = tokio::spawn(async move {
             let _client = self.client;
-            let result = vpn::bridge_h3(
+            let bridge = vpn::bridge_h3(
                 device,
                 &self.config,
                 self.stream,
                 self.packets,
                 stats,
                 Some(status.clone()),
-            )
-            .await
-            .map_err(bridge_error);
+            );
+            let result = tokio::select! {
+                result = bridge => result.map_err(bridge_error),
+                result = crate::client::configuration_deadline(status.subscribe()) => result,
+                result = async {
+                    match self.probe {
+                        Some(probe)=>probe.monitor().await,
+                        None=>std::future::pending().await,
+                    }
+                } => result,
+            };
             status.send_replace(match &result {
                 Ok(()) => SessionState::Closed,
                 Err(error) => SessionState::Failed {

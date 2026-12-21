@@ -27,6 +27,10 @@ struct Packet {
 struct Route {
     send: mpsc::Sender<Packet>,
     budget: Arc<Semaphore>,
+    #[cfg(feature = "client")]
+    probe: Option<Arc<crate::h3_probe::Probe>>,
+    #[cfg(feature = "server")]
+    echo: Option<Instant>,
 }
 struct Shared {
     routes: Mutex<HashMap<u64, Route>>,
@@ -91,8 +95,33 @@ impl Hub {
         let read = shared.clone();
         let send = datagrams.clone();
         let task = tokio::spawn(async move {
-            while let Ok((id, bytes)) = datagrams.recv().await {
-                read.deliver(id, bytes);
+            while let Ok((id, context, bytes)) = datagrams.recv_context().await {
+                if context == 0 {
+                    read.deliver(id, bytes);
+                    continue;
+                }
+                #[cfg(any(feature = "client", feature = "server"))]
+                if context == u64::from(crate::h3_probe::CONTEXT)
+                    && bytes.len() == crate::vpn::H3_MTU
+                {
+                    let mut routes = read.routes.lock().unwrap();
+                    let Some(route) = routes.get_mut(&id) else {
+                        continue;
+                    };
+                    #[cfg(feature = "client")]
+                    if let Some(probe) = &route.probe {
+                        probe.acknowledge(&bytes);
+                    }
+                    #[cfg(feature = "server")]
+                    if let Some(next) = &mut route.echo
+                        && *next <= Instant::now() + Duration::from_millis(100)
+                    {
+                        // Two back-to-back checks at setup, then at most 10/s.
+                        *next = (*next).max(Instant::now()) + Duration::from_millis(100);
+                        drop(routes);
+                        let _ = datagrams.send_context(id, crate::h3_probe::CONTEXT, bytes);
+                    }
+                }
             }
             read.closed.store(true, Ordering::Release);
             read.routes.lock().unwrap().clear();
@@ -119,6 +148,10 @@ impl Hub {
             Route {
                 send,
                 budget: Arc::new(Semaphore::new(QUEUE_BYTES)),
+                #[cfg(feature = "client")]
+                probe: None,
+                #[cfg(feature = "server")]
+                echo: None,
             },
         );
         Ok((
@@ -132,6 +165,39 @@ impl Hub {
                 id,
             },
         ))
+    }
+    #[cfg(feature = "client")]
+    pub(crate) fn probes(&self) -> Vec<Arc<crate::h3_probe::Probe>> {
+        self.shared
+            .routes
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|r| r.probe.clone())
+            .collect()
+    }
+    #[cfg(feature = "client")]
+    pub(crate) fn enable_probe(&self, id: u64) -> Result<Arc<crate::h3_probe::Probe>> {
+        let probe = Arc::new(crate::h3_probe::Probe::new(self.datagrams.clone(), id));
+        self.shared
+            .routes
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .ok_or(Error::Closed)?
+            .probe = Some(probe.clone());
+        Ok(probe)
+    }
+    #[cfg(feature = "server")]
+    pub(crate) fn enable_echo(&self, id: u64) -> Result<()> {
+        self.shared
+            .routes
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .ok_or(Error::Closed)?
+            .echo = Some(Instant::now());
+        Ok(())
     }
     pub fn dropped(&self) -> u64 {
         self.shared.drops.load(Ordering::Relaxed)
@@ -164,7 +230,7 @@ impl Sender {
     pub async fn require_vpn_mtu(&self) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(1);
         loop {
-            match self.datagrams.require_mtu(self.id, 1280) {
+            match self.datagrams.require_mtu(self.id, crate::vpn::H3_MTU) {
                 Ok(()) => return Ok(()),
                 Err(Error::PathMtu { .. }) if Instant::now() < deadline => {
                     tokio::time::sleep(Duration::from_millis(10)).await
@@ -177,12 +243,16 @@ impl Sender {
     /// cannot establish that the path still supports the IPv6 minimum.
     #[cfg(any(feature = "client", feature = "server"))]
     pub(crate) async fn watch_vpn_mtu(&self) -> Result<()> {
-        watch_vpn_mtu(|| self.datagrams.require_mtu(self.id, 1280)).await
+        watch_vpn_mtu(|| self.datagrams.require_mtu(self.id, crate::vpn::H3_MTU)).await
+    }
+    #[cfg(any(feature = "client", feature = "server"))]
+    pub(crate) async fn send_packet(&self, packet: &[u8]) -> Result<()> {
+        self.datagrams.send_packet(self.id, packet).await
     }
     pub fn send(&self, packet: Bytes) -> Result<()> {
         // Do not allow small packets to keep an undersized VPN path alive until
         // the periodic check. The transport also checks the actual packet size.
-        self.datagrams.require_mtu(self.id, 1280)?;
+        self.datagrams.require_mtu(self.id, crate::vpn::H3_MTU)?;
         self.datagrams.send(self.id, packet)
     }
 }
@@ -240,6 +310,10 @@ mod tests {
                 Route {
                     send: send.clone(),
                     budget: budget.clone(),
+                    #[cfg(feature = "client")]
+                    probe: None,
+                    #[cfg(feature = "server")]
+                    echo: None,
                 },
             )])),
             drops: AtomicU64::new(0),

@@ -25,6 +25,9 @@ use tokio::{
 };
 use tokio_rustls::rustls;
 
+#[path = "support/performance.rs"]
+mod performance;
+
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
 struct Fixture {
@@ -519,6 +522,7 @@ async fn session_retains_packet_device_across_loss_failed_recovery_and_new_carri
         .await
         .unwrap();
         assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert!(session.probe_carrier().await.is_err());
         fixture.stop().await;
         // A server without VPN capability rejects negotiation; the device remains owned.
         let rejected = Fixture::new(None).await;
@@ -787,6 +791,9 @@ async fn h3_vpn_carries_full_mtu_datagrams_and_reliable_configuration() {
     .await
     .unwrap();
     let mut request = packet([198, 18, 0, 1], [198, 18, 0, 2]);
+    request.resize(1281, 0x5a);
+    request[2..4].copy_from_slice(&1281_u16.to_be_bytes());
+    tx.send(request.clone()).unwrap();
     request.resize(1280, 0x5a);
     request[2..4].copy_from_slice(&1280_u16.to_be_bytes());
     tx.send(request.clone()).unwrap();
@@ -797,6 +804,8 @@ async fn h3_vpn_carries_full_mtu_datagrams_and_reliable_configuration() {
             .unwrap(),
         request
     );
+    assert_eq!(tunnel.stats().mtu_drops, 1);
+    assert_eq!(tunnel.stats().tx_bytes, 1280);
     let response = packet([198, 18, 0, 2], [198, 18, 0, 1]);
     server_tx.send(response.clone()).unwrap();
     assert_eq!(
@@ -884,6 +893,15 @@ async fn h3_proxy_preserves_half_close_and_cancels_upstream_on_drop() {
     let target = listener.local_addr().unwrap().to_string();
     let mut flow = client.open_tcp(&target).await.unwrap();
     let (mut upstream, _) = listener.accept().await.unwrap();
+    // Request/response must work without a second write, explicit flush or FIN.
+    flow.write_all(b"?").await.unwrap();
+    timeout(Duration::from_secs(2), async {
+        assert_eq!(upstream.read_u8().await.unwrap(), b'?');
+        upstream.write_all(b"!").await.unwrap();
+        assert_eq!(flow.read_u8().await.unwrap(), b'!');
+    })
+    .await
+    .unwrap();
     let echo = tokio::spawn(async move {
         let mut data = Vec::new();
         upstream.read_to_end(&mut data).await.unwrap();
@@ -1107,4 +1125,145 @@ async fn router_slow_peers_do_not_stall_fast_peers_under_bursts() {
     drop(peers);
     assert_eq!(router.stats().queued_bytes, 0);
     router.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn reset_during_tls_allows_another_address_but_bad_identity_does_not() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socket = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+    let (mut peer, _) = l.accept().await.unwrap();
+    let reset = tokio::spawn(async move {
+        peer.read_u8().await.unwrap();
+        peer.set_zero_linger().unwrap();
+    });
+    let config = ClientConfig {
+        authority: "localhost:8443".into(),
+        server_name: "localhost".into(),
+        credential: Credential::bearer(TOKEN).unwrap(),
+        additional_ca_pem: None,
+    };
+    let error = Client::connect_over(config.clone(), socket)
+        .await
+        .err()
+        .unwrap();
+    reset.await.unwrap();
+    assert!(error.permits_transport_fallback(), "{error:?}");
+    let fixture = Fixture::new(None).await;
+    let error = Client::connect_over(config, TcpStream::connect(fixture.address).await.unwrap())
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(error, foldfin::error::Error::Tls(_)));
+    assert!(!error.permits_transport_fallback());
+    fixture.stop().await;
+}
+
+#[cfg(feature = "h3")]
+#[tokio::test]
+async fn h3_probe_detects_partial_udp_loss_after_connect() {
+    let proxy = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let via = proxy.local_addr().unwrap();
+    let remaining = Arc::new(AtomicUsize::new(0));
+    let drop_count = Arc::new(AtomicUsize::new(0));
+    let server_drops = Arc::new(AtomicUsize::new(0));
+    let (server_device, _server_tx, mut server_rx) = device(server_drops.clone());
+    let fixture = Fixture::new_with_transport(
+        Some(VpnConfig {
+            policy: config("198.18.0.2", "198.18.0.1"),
+            device: Arc::new(Factory(Mutex::new(Some(server_device)))),
+        }),
+        true,
+    )
+    .await;
+    let addr = fixture.address;
+    let losses = remaining.clone();
+    let dropped = drop_count.clone();
+    let relay = tokio::spawn(async move {
+        let mut packet = [0; 65536];
+        let mut client = None;
+        while let Ok((size, src)) = proxy.recv_from(&mut packet).await {
+            let target = if src == addr {
+                client.unwrap()
+            } else {
+                client = Some(src);
+                if size > 1000
+                    && losses
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                        .is_ok()
+                {
+                    dropped.fetch_add(1, Ordering::SeqCst);
+                    continue;
+                }
+                addr
+            };
+            proxy.send_to(&packet[..size], target).await.unwrap();
+        }
+    });
+    let client = foldfin::h3_client::Client::connect_over(
+        ClientConfig {
+            authority: "localhost:8443".into(),
+            server_name: "localhost".into(),
+            credential: Credential::bearer(TOKEN).unwrap(),
+            additional_ca_pem: Some(fixture.certificate.clone()),
+        },
+        std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+        via,
+    )
+    .await
+    .unwrap();
+    client.probe().await.unwrap();
+    let prepared = client
+        .prepare_vpn(config("198.18.0.1", "198.18.0.2"))
+        .await
+        .unwrap();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let (device, tx, _rx) = device(drops.clone());
+    let tunnel = prepared.start(device);
+    let mut state = tunnel.subscribe();
+    timeout(Duration::from_secs(3), async {
+        while !matches!(*state.borrow_and_update(), SessionState::Running) {
+            state.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    client.probe().await.unwrap();
+    assert_eq!(tunnel.stats().rx_bytes, 0);
+    assert_eq!(tunnel.stats().tx_bytes, 0);
+    assert!(server_rx.try_recv().is_err());
+    // A single lost datagram is recoverable. Persistent size-selective
+    // loss must fail even though short packets and stream data still pass.
+    remaining.store(1, Ordering::SeqCst);
+    client.probe().await.unwrap();
+    assert_eq!(drop_count.load(Ordering::SeqCst), 1);
+    remaining.store(usize::MAX, Ordering::SeqCst);
+    let small = packet([198, 18, 0, 1], [198, 18, 0, 2]);
+    tx.send(small.clone()).unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(2), server_rx.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        small
+    );
+    let failure = timeout(Duration::from_secs(7), client.probe())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(failure.permits_transport_fallback(), "{failure:?}");
+    assert!(drop_count.load(Ordering::SeqCst) >= 3);
+    timeout(Duration::from_secs(2), tunnel.closed())
+        .await
+        .unwrap();
+    assert!(
+        tunnel
+            .stop()
+            .await
+            .unwrap_err()
+            .permits_transport_fallback()
+    );
+    client.stop().await.unwrap();
+    fixture.stop().await;
+    relay.abort();
+    let _ = relay.await;
 }

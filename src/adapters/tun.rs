@@ -13,6 +13,47 @@ use std::{
 };
 use tokio::io::unix::AsyncFd;
 
+// Linux UAPI <linux/if_tun.h>. Older kernels and libc versions lack
+// IFF_BACKPRESSURE. Enable it only when the running driver advertises it.
+#[cfg(target_os = "linux")]
+const IFF_BACKPRESSURE: libc::c_int = 0x0080;
+
+#[cfg(target_os = "linux")]
+fn tun_flags(features: libc::c_int) -> libc::c_short {
+    (libc::IFF_TUN | libc::IFF_NO_PI | (features & IFF_BACKPRESSURE)) as libc::c_short
+}
+
+/// Query the interface in the current network namespace, without changing it.
+#[cfg(target_os = "linux")]
+pub fn check_mtu(name: &str, maximum: usize) -> io::Result<usize> {
+    if name.is_empty() || name.len() >= libc::IFNAMSIZ || name.as_bytes().contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid TUN name",
+        ));
+    }
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    // SAFETY: ifreq can be initialized to zero, leaving the name NUL terminated.
+    let mut req: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (dest, source) in req.ifr_name.iter_mut().zip(name.bytes()) {
+        *dest = source as libc::c_char;
+    }
+    // SAFETY: SIOCGIFMTU writes the MTU member on success, with a live socket and ifreq.
+    let mtu = unsafe {
+        if libc::ioctl(socket.as_raw_fd(), libc::SIOCGIFMTU, &mut req) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        req.ifr_ifru.ifru_mtu as usize
+    };
+    if mtu > maximum {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("TUN {name} MTU {mtu} exceeds transport maximum {maximum}"),
+        ));
+    }
+    Ok(mtu)
+}
+
 pub struct Tun(Arc<AsyncFd<File>>);
 
 impl Tun {
@@ -61,7 +102,12 @@ impl Tun {
         for (dest, source) in req.ifr_name.iter_mut().zip(name.as_bytes()) {
             *dest = *source as libc::c_char;
         }
-        req.ifr_ifru.ifru_flags = (libc::IFF_TUN | libc::IFF_NO_PI) as libc::c_short;
+        let mut features: libc::c_int = 0;
+        // SAFETY: the ioctl writes a single integer into a live local.
+        if unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNGETFEATURES, &mut features) } < 0 {
+            features = 0;
+        }
+        req.ifr_ifru.ifru_flags = tun_flags(features);
         // SAFETY: file and req are live for the ioctl.
         if unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNSETIFF, &req) } < 0 {
             return Err(io::Error::last_os_error());
@@ -124,4 +170,13 @@ impl PacketDeviceFactory for NamedTun {
     fn open(&self) -> io::Result<PacketDevice> {
         Tun::open(&self.0).map(Tun::into_device)
     }
+}
+
+#[cfg(all(target_os = "linux", test))]
+#[test]
+fn tun_backpressure_is_capability_gated() {
+    let base = libc::IFF_TUN | libc::IFF_NO_PI;
+    assert_eq!(tun_flags(0) as i32, base);
+    assert_eq!(tun_flags(0x7173) as i32, base);
+    assert_eq!(tun_flags(0x71f3) as i32, base | IFF_BACKPRESSURE);
 }

@@ -170,6 +170,13 @@ pub struct ServerArgs {
     vpn_peer_routes: Vec<ipnet::IpNet>,
 }
 
+#[cfg(feature = "h3")]
+fn tune_udp_socket(socket: &std::net::UdpSocket) {
+    if let Err(error) = crate::h3_transport::tune_udp_socket(socket) {
+        tracing::debug!(%error, "using OS UDP buffer limits");
+    }
+}
+
 async fn run_client(args: ClientArgs) -> Result<()> {
     ensure!(
         args.listen.ip().is_loopback(),
@@ -214,6 +221,7 @@ async fn run_client(args: ClientArgs) -> Result<()> {
             } else {
                 "[::]:0"
             })?;
+            tune_udp_socket(&socket);
             crate::h3_client::Client::connect_over(config, socket, address)
                 .await?
                 .into()
@@ -223,22 +231,26 @@ async fn run_client(args: ClientArgs) -> Result<()> {
         #[cfg(target_os = "linux")]
         {
             let name = args.tun.unwrap();
+            let mtu = crate::adapters::tun::check_mtu(&name, client.vpn_mtu())?;
             let prepared = client
                 .prepare_vpn(policy)
                 .await
                 .context("IP tunnel rejected")?;
             let device = crate::adapters::tun::Tun::open(&name)?.into_device();
             let tunnel = prepared.start(device);
-            tracing::info!(
-                "CONNECT-IP ready on {} (static peer, MTU {})",
-                name,
-                match args.transport {
-                    Transport::H2 => crate::vpn::MTU,
-                    #[cfg(feature = "h3")]
-                    Transport::H3 => 1280,
+            let run = async {
+                use crate::stats::SessionState;
+                let mut state = tunnel.subscribe();
+                let ready = state
+                    .wait_for(|s| !matches!(s, SessionState::AwaitingConfiguration))
+                    .await
+                    .is_ok_and(|s| matches!(*s, SessionState::Running));
+                if ready {
+                    tracing::info!("CONNECT-IP ready on {} (static peer, MTU {})", name, mtu);
+                    tunnel.closed().await;
                 }
-            );
-            tokio::select! { _ = shutdown() => {}, _ = tunnel.closed() => {} }
+            };
+            tokio::select! { _ = shutdown() => {}, _ = run => {} }
             tunnel.stop().await.map_err(Into::into)
         }
         #[cfg(not(target_os = "linux"))]
@@ -268,6 +280,15 @@ async fn run_server(args: ServerArgs) -> Result<()> {
         )?;
         #[cfg(target_os = "linux")]
         {
+            #[cfg(feature = "h3")]
+            let max = if args.h3 {
+                crate::vpn::H3_MTU
+            } else {
+                crate::vpn::MTU
+            };
+            #[cfg(not(feature = "h3"))]
+            let max = crate::vpn::MTU;
+            crate::adapters::tun::check_mtu(&name, max)?;
             Some(crate::server::VpnConfig {
                 policy,
                 device: Arc::new(crate::adapters::tun::NamedTun(name)),
@@ -309,6 +330,7 @@ async fn run_server(args: ServerArgs) -> Result<()> {
     if args.h3 {
         let tcp = TcpListener::bind(args.listen).await?;
         let udp = std::net::UdpSocket::bind(tcp.local_addr()?)?;
+        tune_udp_socket(&udp);
         let (cancel, mut first) = tokio::sync::watch::channel(false);
         let mut second = first.clone();
         let h2 = server.serve(tcp, async {

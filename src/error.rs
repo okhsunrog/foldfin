@@ -27,6 +27,20 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
+    pub(crate) fn retryable_io(error: &std::io::Error) -> bool {
+        use std::io::ErrorKind::*;
+        matches!(
+            error.kind(),
+            ConnectionRefused
+                | ConnectionReset
+                | ConnectionAborted
+                | NetworkUnreachable
+                | HostUnreachable
+                | TimedOut
+                | BrokenPipe
+        )
+    }
+
     /// Conservative candidate fallback: certificate, authentication, policy and
     /// unclassified protocol failures never trigger another transport.
     pub fn permits_transport_fallback(&self) -> bool {
@@ -34,14 +48,8 @@ impl Error {
             Self::Timeout(_) | Self::PathMtu { .. } | Self::Closed => true,
             Self::Rejected(501) => true,
             Self::Unsupported("QUIC datagrams") => true,
-            Self::Io(error) => matches!(
-                error.kind(),
-                std::io::ErrorKind::ConnectionRefused
-                    | std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::NetworkUnreachable
-                    | std::io::ErrorKind::HostUnreachable
-                    | std::io::ErrorKind::TimedOut
-            ),
+            Self::Io(error) => Self::retryable_io(error),
+            Self::H2(error) => error.get_io().is_some_and(Self::retryable_io),
             _ => false,
         }
     }

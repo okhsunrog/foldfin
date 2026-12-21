@@ -15,6 +15,8 @@ use std::net::IpAddr;
 
 pub const PATH: &str = "/.well-known/masque/ip/*/*/";
 pub const MTU: usize = 1500;
+/// Maximum configured inner packet size on the HTTP/3 VPN path.
+pub const H3_MTU: usize = 1280;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -85,7 +87,7 @@ fn allowed_ip(ip: IpAddr) -> bool {
         }
 }
 
-fn varint(bytes: &[u8]) -> Option<(u64, usize)> {
+pub(crate) fn varint(bytes: &[u8]) -> Option<(u64, usize)> {
     let size = 1 << (bytes.first()? >> 6);
     if bytes.len() < size {
         return None;
@@ -128,7 +130,6 @@ fn append_datagram(out: &mut Vec<u8>, packet: &[u8]) {
 pub struct Decoder {
     header: Vec<u8>,
     remaining: Option<u64>,
-    datagram: bool,
     kind: u64,
     body: Vec<u8>,
 }
@@ -168,21 +169,27 @@ impl Decoder {
             if let Some((kind, type_len)) = varint(&self.header)
                 && let Some((length, _)) = varint(&self.header[type_len..])
             {
-                self.datagram = kind == 0;
                 self.kind = kind;
                 ensure!(
-                    !self.datagram || length <= (MTU + 8) as u64,
+                    kind != 0 || length <= (MTU + 8) as u64,
                     "oversized DATAGRAM capsule"
                 );
                 ensure!(
                     kind == 0 || kind > 3 || length <= 4096,
                     "oversized configuration capsule"
                 );
-                self.remaining = Some(length);
                 self.header.clear();
-                if length == 0 {
-                    self.complete(&mut event)?;
+                // Most capsules are entirely within this DATA frame. Borrow
+                // their bodies directly and only assemble split capsules.
+                if length <= input.len() as u64 {
+                    let (body, rest) = input.split_at(length as usize);
+                    if kind <= 3 {
+                        control::decode(kind, body, &mut event)?;
+                    }
+                    input = rest;
+                    continue;
                 }
+                self.remaining = Some(length);
             }
         }
         Ok(())
@@ -279,7 +286,7 @@ async fn send_packets(
     // carrier still applies backpressure after this fixed queue fills. These
     // are borrowed futures, not detached tasks; session teardown drops both.
     let (queued, mut batches) = tokio::sync::mpsc::channel(OUTBOUND_BATCHES);
-    let collect = collect_packets(recv, config, queued);
+    let collect = collect_packets(recv, config, queued, counters);
     let forward = async {
         loop {
             let batch = tokio::select! {
@@ -310,16 +317,39 @@ async fn send_packets(
 const OUTBOUND_BATCHES: usize = 64;
 
 #[cfg(any(feature = "client", feature = "server"))]
+#[derive(Default)]
+struct Batch {
+    wire: Vec<u8>,
+    // End of each capsule and start of its raw packet within wire.
+    offsets: Vec<(u16, u16)>,
+}
+
+#[cfg(any(feature = "client", feature = "server"))]
+impl Batch {
+    fn push(&mut self, packet: &[u8]) {
+        const _: () = assert!(crate::CHUNK + MTU + 8 <= u16::MAX as usize);
+        if self.offsets.is_empty() {
+            self.wire.reserve(crate::CHUNK + MTU + 8);
+            self.offsets.reserve(32);
+        }
+        append_datagram(&mut self.wire, packet);
+        let end = self.wire.len();
+        self.offsets.push((end as u16, (end - packet.len()) as u16));
+    }
+}
+
+#[cfg(any(feature = "client", feature = "server"))]
 async fn collect_packets(
     recv: &mut dyn crate::packet::PacketRecv,
     config: &Config,
-    queued: tokio::sync::mpsc::Sender<Vec<Bytes>>,
+    queued: tokio::sync::mpsc::Sender<Batch>,
+    counters: &crate::stats::Counters,
 ) -> Result<()> {
     let mut buf = vec![0; 65536]; // large enough to detect an oversized TUN packet
     let mut work = 0;
     loop {
         let mut n = poll_fn(|cx| recv.poll_recv(cx, &mut buf)).await?;
-        let mut batch = Vec::with_capacity(32);
+        let mut batch = Batch::default();
         let mut bytes = 0;
         // Coalesce only packets already queued on TUN, without a timer.
         // Each remains a separate capsule. A DATA frame per tiny TCP ACK
@@ -331,10 +361,12 @@ async fn collect_packets(
                 tokio::task::yield_now().await;
                 work = 0;
             }
-            if let Some((source, destination)) = addresses(&buf[..n])
+            if n > MTU {
+                counters.mtu_drop();
+            } else if let Some((source, destination)) = addresses(&buf[..n])
                 && config.incoming(destination, source)
             {
-                batch.push(Bytes::copy_from_slice(&buf[..n]));
+                batch.push(&buf[..n]);
                 bytes += n + 8;
             }
             if bytes >= crate::CHUNK || index == 31 {
@@ -345,7 +377,7 @@ async fn collect_packets(
                 None => break,
             }
         }
-        if !batch.is_empty() {
+        if !batch.wire.is_empty() {
             queued.send(batch).await.context("packet sender closed")?;
         }
     }
@@ -355,22 +387,58 @@ async fn collect_packets(
 
 #[cfg(any(feature = "client", feature = "server"))]
 fn encode_packets(
-    packets: Vec<Bytes>,
+    mut batch: Batch,
     config: &Config,
     state: &std::sync::Mutex<control::State>,
     counters: &crate::stats::Counters,
 ) -> Bytes {
-    let mut data = Vec::with_capacity(crate::CHUNK + MTU + 8);
+    let mut start = 0;
+    let mut used = 0;
+    let mut payload = 0;
     let state = state.lock().unwrap();
-    for packet in packets {
-        if let Some((source, destination)) = addresses(&packet)
-            && state.outbound(config, source, destination)
+    // Serialization already happened at collection. Compact in place only
+    // if a route or address was withdrawn while data waited for H2 credit.
+    for (end, offset) in batch.offsets {
+        let (end, offset) = (usize::from(end), usize::from(offset));
+        if let Some((src, dst)) = addresses(&batch.wire[offset..end])
+            && state.outbound(config, src, dst)
         {
-            append_datagram(&mut data, &packet);
-            counters.tx(packet.len());
+            if start != used {
+                batch.wire.copy_within(start..end, used);
+            }
+            payload += end - offset;
+            used += end - start;
         }
+        start = end;
     }
-    Bytes::from(data)
+    batch.wire.truncate(used);
+    counters.tx(payload);
+    Bytes::from(batch.wire)
+}
+
+#[cfg(any(feature = "client", feature = "server"))]
+fn publish_configuration(
+    state: &control::State,
+    previous: bool,
+    status: Option<&tokio::sync::watch::Sender<crate::stats::SessionState>>,
+) {
+    if previous == state.confirmed() {
+        return;
+    }
+    let next = if state.confirmed() {
+        tracing::info!(
+            addresses = state.assigned().len(),
+            routes = state.routes().len(),
+            "CONNECT-IP configuration confirmed"
+        );
+        crate::stats::SessionState::Running
+    } else {
+        tracing::warn!("CONNECT-IP endpoint configuration withdrawn");
+        crate::stats::SessionState::AwaitingConfiguration
+    };
+    if let Some(status) = status {
+        status.send_replace(next);
+    }
 }
 
 #[cfg(any(feature = "client", feature = "server"))]
@@ -384,42 +452,41 @@ async fn receive_packets(
     counters: &crate::stats::Counters,
 ) -> Result<()> {
     let mut decoder = Decoder::default();
-    let mut confirmed = false;
     let mut frames = 0;
     let mut written = 0;
+    // Reuse a single frame scratch buffer. Packet slices from the decoder
+    // may point into its assembly buffer and cannot live across await.
+    let mut frame = Vec::with_capacity(crate::CHUNK + MTU);
+    let mut ends = Vec::with_capacity(32);
     while let Some(data) = input.data().await {
         let data = data?;
-        let mut packets = Vec::new();
+        frame.clear();
+        ends.clear();
         decoder.feed_events(&data, |event| {
             if let control::Event::Packet(packet) = event {
                 if let Some((source, destination)) = addresses(packet)
                     && config.incoming(source, destination)
                 {
-                    packets.push(packet.to_vec());
+                    frame.extend_from_slice(packet);
+                    ends.push(frame.len());
                 }
             } else {
                 let mut state = state.lock().unwrap();
+                let was_confirmed = state.confirmed();
                 if let Some(reply) = state.apply(event, config)? {
                     replies
                         .try_send(reply)
                         .context("configuration response queue full")?;
                 }
-                if !confirmed && state.confirmed() {
-                    confirmed = true;
-                    if let Some(status) = &status {
-                        status.send_replace(crate::stats::SessionState::Running);
-                    }
-                    tracing::info!(
-                        addresses = state.assigned().len(),
-                        routes = state.routes().len(),
-                        "CONNECT-IP configuration confirmed"
-                    );
-                }
+                publish_configuration(&state, was_confirmed, status);
             }
             Ok(())
         })?;
-        for packet in packets {
-            poll_fn(|cx| send.poll_send(cx, &packet)).await?;
+        let mut start = 0;
+        for &end in &ends {
+            let packet = &frame[start..end];
+            poll_fn(|cx| send.poll_send(cx, packet)).await?;
+            start = end;
             counters.rx(packet.len());
             written += 1;
             if written == 32 {
@@ -501,6 +568,20 @@ mod tests {
         assert_eq!(count, 1);
     }
     #[test]
+    fn default_route_preserves_source_policy_and_excludes_link_local() {
+        let config = Config {
+            local: vec!["192.0.2.1".parse().unwrap()],
+            peer: vec!["192.0.2.2".parse().unwrap()],
+            local_routes: vec!["0.0.0.0/0".parse().unwrap()],
+            peer_routes: Vec::new(),
+        };
+        let public = "203.0.113.1".parse().unwrap();
+        assert!(config.incoming(config.peer[0], public));
+        assert!(!config.incoming("192.0.2.3".parse().unwrap(), public));
+        assert!(!config.incoming(config.peer[0], "169.254.1.2".parse().unwrap()));
+    }
+
+    #[test]
     fn packet_lengths() {
         let mut packet = vec![0; 20];
         packet[0] = 0x45;
@@ -569,7 +650,8 @@ mod queue_tests {
         let mut source = Rejected(0);
         let (queued, _receiver) = tokio::sync::mpsc::channel(1);
         let config = config();
-        let mut task = Box::pin(collect_packets(&mut source, &config, queued));
+        let counters = crate::stats::Counters::default();
+        let mut task = Box::pin(collect_packets(&mut source, &config, queued, &counters));
         poll_fn(|cx| {
             assert!(task.as_mut().poll(cx).is_pending());
             Poll::Ready(())
@@ -598,7 +680,8 @@ mod queue_tests {
         let (queued, mut batches) = tokio::sync::mpsc::channel(OUTBOUND_BATCHES);
         let observe = queued.clone();
         let config = config();
-        let mut producer = Box::pin(collect_packets(&mut source, &config, queued));
+        let counters = crate::stats::Counters::default();
+        let mut producer = Box::pin(collect_packets(&mut source, &config, queued, &counters));
         tokio::time::timeout(
             std::time::Duration::from_secs(1),
             poll_fn(|cx| {
@@ -614,7 +697,7 @@ mod queue_tests {
         .await
         .unwrap();
         assert_eq!(reads.load(Ordering::SeqCst), OUTBOUND_BATCHES + 1);
-        assert_eq!(batches.recv().await.unwrap()[0][20], 0);
+        assert_eq!(batches.recv().await.unwrap().wire[24], 0);
         poll_fn(|cx| {
             assert!(producer.as_mut().poll(cx).is_pending());
             if observe.capacity() == 0 {
@@ -626,7 +709,7 @@ mod queue_tests {
         })
         .await;
         assert_eq!(reads.load(Ordering::SeqCst), OUTBOUND_BATCHES + 2);
-        assert_eq!(batches.recv().await.unwrap()[0][20], 1);
+        assert_eq!(batches.recv().await.unwrap().wire[24], 1);
         drop(producer);
         let frozen = reads.load(Ordering::SeqCst);
         tokio::task::yield_now().await;
@@ -655,7 +738,8 @@ mod queue_tests {
             .apply(control::Event::Routes(vec![route.clone()]), &config)
             .unwrap();
         // This batch was read under the previous route, then withdrawn.
-        let pending = vec![packet(42)];
+        let mut pending = Batch::default();
+        pending.push(&packet(42));
         state
             .apply(control::Event::Routes(Vec::new()), &config)
             .unwrap();
@@ -669,7 +753,13 @@ mod queue_tests {
             .apply(control::Event::Routes(vec![route]), &config)
             .unwrap();
         let p = packet(43);
-        let data = encode_packets(vec![p.clone()], &config, &state, &counters);
+        let mut batch = Batch::default();
+        let mut withdrawn = p.to_vec();
+        withdrawn[19] = 3;
+        batch.push(&withdrawn);
+        batch.push(&p);
+        batch.push(&withdrawn);
+        let data = encode_packets(batch, &config, &state, &counters);
         assert_eq!(data, datagram(&p));
         assert_eq!(counters.snapshot().tx_bytes, p.len() as u64);
     }
@@ -716,12 +806,7 @@ pub(crate) async fn bridge_h3(
                         ensure!(replies.len() < 16, "too many pending control replies");
                         replies.push(reply);
                     }
-                    if state.confirmed() && !was_confirmed {
-                        tracing::info!("CONNECT-IP configuration confirmed");
-                        if let Some(status) = &status {
-                            status.send_replace(crate::stats::SessionState::Running);
-                        }
-                    }
+                    publish_configuration(&state, was_confirmed, status.as_ref());
                 }
                 Ok(())
             })?;
@@ -735,33 +820,45 @@ pub(crate) async fn bridge_h3(
     };
     let upload = async {
         let mut buffer = vec![0; 65536];
+        let mut work = 0;
         loop {
             let length = poll_fn(|cx| device.recv.poll_recv(cx, &mut buffer)).await?;
             ensure!(length != 0, "packet device closed");
-            if length <= 1280
-                && let Some((source, destination)) = addresses(&buffer[..length])
+            if length > H3_MTU {
+                counters.mtu_drop();
+            } else if let Some((source, destination)) = addresses(&buffer[..length])
                 && config.incoming(destination, source)
                 && state.lock().unwrap().outbound(config, source, destination)
             {
-                sender.send(Bytes::copy_from_slice(&buffer[..length]))?;
+                sender.send_packet(&buffer[..length]).await?;
                 counters.tx(length);
             }
-            tokio::task::yield_now().await;
+            work += 1;
+            if work == 32 {
+                work = 0;
+                tokio::task::yield_now().await;
+            }
         }
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())
     };
     let download = async {
+        let mut work = 0;
         loop {
             let packet = receiver.recv().await?;
-            if packet.len() <= 1280
-                && let Some((source, destination)) = addresses(&packet)
+            if packet.len() > H3_MTU {
+                counters.mtu_drop();
+            } else if let Some((source, destination)) = addresses(&packet)
                 && config.incoming(source, destination)
             {
                 poll_fn(|cx| device.send.poll_send(cx, &packet)).await?;
                 counters.rx(packet.len());
             }
-            tokio::task::yield_now().await;
+            work += 1;
+            if work == 32 {
+                work = 0;
+                tokio::task::yield_now().await;
+            }
         }
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())

@@ -33,6 +33,7 @@ pub struct TcpFlow {
     buffered: Bytes,
     eof: bool,
     closing: bool,
+    drive_on_read: bool,
     failed: bool,
     _client: crate::h3_client::Client,
 }
@@ -52,6 +53,7 @@ impl TcpFlow {
             buffered: Bytes::new(),
             eof: false,
             closing: false,
+            drive_on_read: false,
             failed: false,
             _client: client,
         }
@@ -81,6 +83,15 @@ impl AsyncRead for TcpFlow {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
+        // Drive a buffered last chunk even for write_all followed by read.
+        // Never wait on the write half before polling the read half: both ends
+        // may be sending. A waiting split writer must retain its own waker.
+        if self.drive_on_read
+            && let Poll::Ready(result) = self.poll_pending(cx)
+        {
+            self.drive_on_read = false;
+            result?;
+        }
         loop {
             if !self.buffered.is_empty() {
                 let size = self.buffered.len().min(buf.remaining());
@@ -107,6 +118,7 @@ impl AsyncWrite for TcpFlow {
         if self.closing {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
+        self.drive_on_read = false;
         std::task::ready!(self.poll_pending(cx))?;
         let size = data.len().min(16 * 1024);
         if size == 0 {
@@ -118,12 +130,18 @@ impl AsyncWrite for TcpFlow {
             let result = writer.stream.send(data).await;
             (writer, result)
         }));
+        match self.poll_pending(cx) {
+            Poll::Ready(result) => result?,
+            Poll::Pending => self.drive_on_read = true,
+        }
         Poll::Ready(Ok(size))
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.drive_on_read = false;
         self.poll_pending(cx)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.drive_on_read = false;
         std::task::ready!(self.poll_pending(cx))?;
         if !self.closing {
             self.closing = true;

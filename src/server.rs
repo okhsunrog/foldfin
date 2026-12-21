@@ -93,7 +93,7 @@ impl Server {
             #[cfg(feature = "h3")]
             tls,
             authorizer,
-            connections: Arc::new(Semaphore::new(128)),
+            connections: Arc::new(Semaphore::new(crate::h2_window::CONNECTIONS)),
             flows: Arc::new(Semaphore::new(256)),
             counters: Arc::new(Counters::default()),
             receive_budget: crate::h2_window::ReceiveBudget::new(),
@@ -150,31 +150,36 @@ impl Server {
         }
         let setup = async {
             let tls = timeout(crate::DEADLINE, self.0.acceptor.accept(tcp)).await??;
-            let credit = self.0.receive_budget.reserve();
             let mut builder = h2::server::Builder::new();
             builder
                 .initial_window_size(crate::h2_window::RECEIVE_WINDOW)
-                .initial_connection_window_size(credit.window)
+                .initial_connection_window_size(crate::h2_window::INITIAL)
                 .max_concurrent_streams(64)
                 .max_header_list_size(8192)
                 .enable_connect_protocol();
-            Ok::<_, anyhow::Error>((
+            Ok::<_, anyhow::Error>(
                 timeout(crate::DEADLINE, builder.handshake::<_, Bytes>(tls)).await??,
-                credit,
-            ))
+            )
         };
-        // Keep the shared credit reserved through stream cancellation/join and
-        // until the H2 connection itself has released its receive buffers.
-        let (connection, receive_credit) = tokio::select! {
+        // Credit outlives the streams and the H2 connection, including teardown.
+        let mut credit = Vec::new();
+        let mut connection = tokio::select! {
             result = setup => result?,
             _ = cancellation.changed() => return Ok(()),
         };
-        let _receive_credit = receive_credit;
-        let mut connection = connection;
+        let authorized = Arc::new(tokio::sync::Notify::new());
+        let budget = &self.0.receive_budget;
+        let mut upgrade = std::pin::pin!(budget.upgrade(0, &authorized));
         let mut tasks = JoinSet::new();
         let result = loop {
             let request = tokio::select! {
                 _ = cancellation.changed() => break Ok(()),
+                (permit, window) = &mut upgrade => {
+                    credit.push(permit);
+                    connection.set_target_window_size(window);
+                    upgrade.set(budget.upgrade(credit.len(), &authorized));
+                    continue;
+                }
                 request = connection.accept() => request,
                 _ = tasks.join_next(), if !tasks.is_empty() => continue,
             };
@@ -194,6 +199,7 @@ impl Server {
                 continue;
             };
             let inner = self.0.clone();
+            let authorized = authorized.clone();
             tasks.spawn(async move {
                 let _permit = permit;
                 if let Err(error) = serve_authorized(
@@ -202,6 +208,7 @@ impl Server {
                     inner.authorizer.clone(),
                     inner.counters.clone(),
                     inner.sessions.clone(),
+                    authorized,
                 )
                 .await
                 {
@@ -221,6 +228,7 @@ async fn serve_authorized(
     authorizer: Arc<dyn Authorizer>,
     counters: Arc<crate::stats::Counters>,
     sessions: crate::admission::Registry,
+    authorized: Arc<tokio::sync::Notify>,
 ) -> Result<()> {
     let protocol = req
         .extensions()
@@ -266,6 +274,7 @@ async fn serve_authorized(
     if std::future::poll_fn(|cx| std::task::Poll::Ready(reply.poll_reset(cx).is_ready())).await {
         return Ok(());
     }
+    authorized.notify_one();
     serve_granted(req, reply, grant, counters, sessions).await
 }
 
@@ -543,14 +552,14 @@ impl Server {
                 });
             }
             let (_slot, _owner) = (slot, owner);
-            stream
-                .respond(
-                    Response::builder()
-                        .status(200)
-                        .header("capsule-protocol", "?1")
-                        .body(())?,
-                )
-                .await?;
+            let mut response = Response::builder()
+                .status(200)
+                .header("capsule-protocol", "?1");
+            if crate::h3_probe::enabled(request.headers()) {
+                packets.lock().await.enable_echo(stream.id())?;
+                response = response.header(crate::h3_probe::HEADER, crate::h3_probe::VALUE);
+            }
+            stream.respond(response.body(())?).await?;
             return tokio::select! {
                 biased;
                 _ = grant.cancelled() => Ok(()),
@@ -641,6 +650,7 @@ mod admission_tests {
                 access,
                 Arc::new(Counters::default()),
                 crate::admission::Registry::default(),
+                Arc::new(tokio::sync::Notify::new()),
             );
             tokio::pin!(serve);
             tokio::select! {

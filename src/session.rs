@@ -60,6 +60,14 @@ impl Prepared {
 pub trait TcpStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> TcpStream for T {}
 impl Carrier {
+    /// Configure both packet devices to at most this inner IP MTU before start.
+    pub fn vpn_mtu(&self) -> usize {
+        match self {
+            Self::H2(_) => vpn::MTU,
+            #[cfg(feature = "h3")]
+            Self::H3(_) => vpn::H3_MTU,
+        }
+    }
     pub async fn open_tcp(&self, target: &str) -> Result<Box<dyn TcpStream>> {
         match self {
             Self::H2(client) => Ok(Box::new(client.open_tcp(target).await?)),
@@ -117,6 +125,7 @@ pub struct Session {
     monitor: Option<JoinHandle<()>>,
     events: watch::Sender<Event>,
     started: Instant,
+    completed_mtu_drops: u64,
     completed_tx: u64,
     completed_rx: u64,
     cleanup_error: Option<Error>,
@@ -133,6 +142,7 @@ impl Session {
             monitor: None,
             events,
             started: Instant::now(),
+            completed_mtu_drops: 0,
             completed_tx: 0,
             completed_rx: 0,
             cleanup_error: None,
@@ -147,6 +157,7 @@ impl Session {
     pub fn stats(&self) -> TrafficStats {
         let current = self.tunnel.as_ref().map(VpnTunnel::stats);
         TrafficStats {
+            mtu_drops: self.completed_mtu_drops + current.as_ref().map_or(0, |s| s.mtu_drops),
             tx_bytes: self.completed_tx + current.as_ref().map_or(0, |s| s.tx_bytes),
             rx_bytes: self.completed_rx + current.as_ref().map_or(0, |s| s.rx_bytes),
             uptime: self.started.elapsed(),
@@ -202,7 +213,9 @@ impl Session {
                     SessionState::Running => {
                         events.send_replace(Event::Running);
                     }
-                    SessionState::AwaitingConfiguration => (),
+                    SessionState::AwaitingConfiguration => {
+                        events.send_replace(Event::Recovering);
+                    }
                     SessionState::Failed { detail } => {
                         events.send_replace(Event::CarrierLost { detail });
                         break;
@@ -224,7 +237,15 @@ impl Session {
     }
     /// Carrier evidence only. The host separately checks IP forwarding and DNS.
     pub async fn probe_carrier(&self) -> Result<()> {
-        self.client.as_ref().ok_or(Error::Closed)?.probe().await
+        let tunnel = self.tunnel.as_ref().ok_or(Error::Closed)?;
+        if !matches!(tunnel.snapshot(), SessionState::Running) {
+            return Err(Error::Closed);
+        }
+        self.client.as_ref().ok_or(Error::Closed)?.probe().await?;
+        if !matches!(tunnel.snapshot(), SessionState::Running) {
+            return Err(Error::Closed);
+        }
+        Ok(())
     }
     /// Host-confirmed underlay change invalidates the old carrier while retaining
     /// packet ownership. No connection is made until the host calls recover.
@@ -256,6 +277,7 @@ impl Session {
         }
         if let Some(tunnel) = self.tunnel.take() {
             let stats = tunnel.stats();
+            self.completed_mtu_drops += stats.mtu_drops;
             self.completed_tx += stats.tx_bytes;
             self.completed_rx += stats.rx_bytes;
         }

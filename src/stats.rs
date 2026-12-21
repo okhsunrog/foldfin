@@ -11,6 +11,8 @@ pub enum SessionState {
 pub struct TrafficStats {
     pub tx_bytes: u64,
     pub rx_bytes: u64,
+    /// Packets discarded at this endpoint for exceeding the VPN MTU.
+    pub mtu_drops: u64,
     pub uptime: Duration,
     /// Age of nonempty payload in either direction.
     pub since_last_payload: Option<Duration>,
@@ -19,10 +21,7 @@ pub struct TrafficStats {
 }
 #[cfg(any(feature = "client", feature = "server"))]
 use std::{
-    sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
     time::Instant,
 };
 #[cfg(any(feature = "client", feature = "server"))]
@@ -30,8 +29,9 @@ pub(crate) struct Counters {
     tx: AtomicU64,
     rx: AtomicU64,
     started: Instant,
-    last_payload: Mutex<Option<Instant>>,
-    last_rx: Mutex<Option<Instant>>,
+    mtu_drops: AtomicU64,
+    last_tx: AtomicU64,
+    last_rx: AtomicU64,
 }
 #[cfg(any(feature = "client", feature = "server"))]
 impl Default for Counters {
@@ -40,36 +40,52 @@ impl Default for Counters {
             tx: AtomicU64::new(0),
             rx: AtomicU64::new(0),
             started: Instant::now(),
-            last_payload: Mutex::new(None),
-            last_rx: Mutex::new(None),
+            mtu_drops: AtomicU64::new(0),
+            last_tx: AtomicU64::new(0),
+            last_rx: AtomicU64::new(0),
         }
     }
 }
 #[cfg(any(feature = "client", feature = "server"))]
 impl Counters {
     pub(crate) fn tx(&self, n: usize) {
-        self.tx.fetch_add(n as u64, Ordering::Relaxed);
-        self.activity(n);
+        self.record(&self.tx, &self.last_tx, n);
     }
     pub(crate) fn rx(&self, n: usize) {
-        self.rx.fetch_add(n as u64, Ordering::Relaxed);
-        if n != 0 {
-            *self.last_rx.lock().unwrap() = Some(Instant::now());
-        }
-        self.activity(n);
+        self.record(&self.rx, &self.last_rx, n);
     }
-    fn activity(&self, n: usize) {
+    fn record(&self, bytes: &AtomicU64, last: &AtomicU64, n: usize) {
         if n != 0 {
-            *self.last_payload.lock().unwrap() = Some(Instant::now());
+            bytes.fetch_add(n as u64, Ordering::Relaxed);
+            // Zero means no activity. Multiple server sessions share these
+            // counters, so an older writer must not move time backwards.
+            last.fetch_max(
+                self.started.elapsed().as_micros() as u64 + 1,
+                Ordering::Relaxed,
+            );
+        }
+    }
+    pub(crate) fn mtu_drop(&self) {
+        if self.mtu_drops.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::warn!("oversized VPN packet dropped; check packet device MTU");
         }
     }
     pub(crate) fn snapshot(&self) -> TrafficStats {
+        let tx = self.last_tx.load(Ordering::Relaxed);
+        let rx = self.last_rx.load(Ordering::Relaxed);
+        let uptime = self.started.elapsed();
+        let age = |stamp: u64| {
+            stamp
+                .checked_sub(1)
+                .map(|us| uptime.saturating_sub(Duration::from_micros(us)))
+        };
         TrafficStats {
             tx_bytes: self.tx.load(Ordering::Relaxed),
             rx_bytes: self.rx.load(Ordering::Relaxed),
-            uptime: self.started.elapsed(),
-            since_last_payload: self.last_payload.lock().unwrap().map(|t| t.elapsed()),
-            since_last_rx_payload: self.last_rx.lock().unwrap().map(|t| t.elapsed()),
+            mtu_drops: self.mtu_drops.load(Ordering::Relaxed),
+            uptime,
+            since_last_payload: age(tx.max(rx)),
+            since_last_rx_payload: age(rx),
         }
     }
 }

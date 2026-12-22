@@ -61,6 +61,17 @@ def worker(role, address, expected_source=None):
             if expected_source:
                 assert peer[0] == expected_source, f'TCP source changed: {peer[0]}'
             threading.Thread(target=handle, args=(connection,), daemon=True).start()
+    elif role == 'load':
+        # Keep the offered rate above the outer shaper for a complete probe interval.
+        with socket.socket(family, socket.SOCK_DGRAM) as udp:
+            udp.setblocking(False)
+            end = time.monotonic() + 37
+            while time.monotonic() < end:
+                try:
+                    udp.sendto(bytes(1200), (address, 31992))
+                except BlockingIOError:
+                    pass
+                time.sleep(.001)
     elif role == 'probe':
         def transfer(index):
             payload = bytes([index + 1]) * (512 * 1024)
@@ -94,7 +105,9 @@ def main():
     parser.add_argument('--quic-cc', choices=['cubic', 'bbr'])
     parser.add_argument('--queue', choices=['throughput', 'responsive', 'fair', 'adaptive'])
     parser.add_argument('--vpn-rate-mbps', type=int)
-    parser.add_argument('--worker', choices=['echo', 'probe'])
+    parser.add_argument('--stress', action='store_true',
+                        help='Check saturated H3 probes, silent H2 loss or SIGHUP during Auto dial')
+    parser.add_argument('--worker', choices=['echo', 'probe', 'load'])
     parser.add_argument('--address')
     parser.add_argument('--expect-source')
     args = parser.parse_args()
@@ -322,6 +335,75 @@ def main():
                     wait_log(log_path, 'reconnects=3', client, 25)
                     run(client_ns, 'ping', '-n', '-c', '1', '-W', '3', '198.18.0.2')
                     print('SIGHUP re-evaluation passed', flush=True)
+                if args.stress and args.auto:
+                    # Leave the old short CONNECTION_CLOSE deliverable so the static
+                    # lease can drain. Only the next padded QUIC Initial is blocked.
+                    # Interrupt a pending QUIC dial. A delayed SIGHUP would first
+                    # attach H2 and then tear down the newly recovered session.
+                    nft('add', 'table', 'ip', 'foldfin_test')
+                    nft('add', 'chain', 'ip', 'foldfin_test', 'out',
+                        '{ type filter hook output priority 0; policy accept; }')
+                    nft('add', 'rule', 'ip', 'foldfin_test', 'out', 'udp dport 8443 ip length > 1000 drop')
+                    privileged('kill', '-HUP', clients[0])
+                    end = time.monotonic() + 3
+                    while log_path.read_text().count('re-evaluating network') < 2:
+                        if time.monotonic() >= end: raise TimeoutError('no path change')
+                        time.sleep(.02)
+                    time.sleep(.25)
+                    nft('delete', 'table', 'ip', 'foldfin_test')
+                    privileged('kill', '-HUP', clients[0])
+                    wait_log(log_path, 'reconnects=4', client, 10)
+                    time.sleep(.5)
+                    text = log_path.read_text()
+                    assert 'transport=H3 reconnects=4' in text and 'reconnects=5' not in text, text
+                    print('SIGHUP interrupted in-flight dial without a second disconnect', flush=True)
+                    # This time also lose the old QUIC close. H2 sees a busy
+                    # static slot until the server's QUIC idle timeout expires.
+                    nft('add', 'table', 'ip', 'foldfin_test')
+                    nft('add', 'chain', 'ip', 'foldfin_test', 'out',
+                        '{ type filter hook output priority 0; policy accept; }')
+                    nft('add', 'rule', 'ip', 'foldfin_test', 'out', 'udp dport 8443 drop')
+                    privileged('kill', '-HUP', clients[0])
+                    time.sleep(6)
+                    assert client.poll() is None
+                    nft('delete', 'table', 'ip', 'foldfin_test')
+                    privileged('kill', '-HUP', clients[0])
+                    wait_log(log_path, 'reconnects=5', client, 75)
+                    run(client_ns, 'ping', '-n', '-c', '2', '-W', '3', '198.18.0.2')
+                    print('Auto recovered after the static slot drained', flush=True)
+                elif args.stress and args.h3:
+                    for ns, dev, target in [(client_ns, 'mc0', '198.18.0.2'),
+                                             (server_ns, 'ms0', '198.18.0.1')]:
+                        privileged('ip', 'netns', 'exec', ns, 'tc', 'qdisc', 'add', 'dev', dev,
+                                   'root', 'tbf', 'rate', '1mbit', 'burst', '8192', 'latency', '120ms')
+                        run(ns, sys.executable, SCRIPT, '--worker', 'load', '--address', target)
+                        privileged('ip', 'netns', 'exec', ns, 'tc', 'qdisc', 'del', 'dev', dev, 'root')
+                        assert client.poll() is None, (tmp/'client.log').read_text()
+                        run(ns, 'ping', '-n', '-c', '2', '-W', '4', target)
+                        print(f'H3 still forwarding after sustained 1 Mbit/s load on {dev}', flush=True)
+                elif args.stress:
+                    # Lose both directions of just the existing TCP connection.
+                    # The client cannot inform the server with FIN or RST.
+                    def block(*cmd):
+                        privileged('ip', 'netns', 'exec', server_ns, 'nft', *cmd)
+                    block('add', 'table', 'ip', 'silent')
+                    block('add', 'chain', 'ip', 'silent', 'inbound',
+                          '{ type filter hook input priority 0; policy accept; }')
+                    block('add', 'rule', 'ip', 'silent', 'inbound', 'tcp dport 8443 drop')
+                    old = subprocess.check_output(['sudo', '-n', 'ip', 'netns', 'pids', client_ns],
+                                                  text=True).split()
+                    ids = [pid for pid in old if pathlib.Path(f'/proc/{pid}/comm').read_text().strip()
+                           in ('foldfin', 'client')]
+                    assert len(ids) == 1
+                    privileged('kill', '-TERM', ids[0])
+                    client.wait(timeout=10)
+                    time.sleep(37)
+                    block('delete', 'table', 'ip', 'silent')
+                    client = launch(client_ns, client_log, *client_args)
+                    time.sleep(.6)
+                    assert client.poll() is None, (tmp/'client.log').read_text()
+                    run(client_ns, 'ping', '-n', '-c', '2', '-W', '3', '198.18.0.2')
+                    print('Silent H2 peer released its static slot', flush=True)
                 # Impair only the carrier interface, leaving the inner TUN untouched.
                 privileged('ip', 'netns', 'exec', client_ns, 'tc', 'qdisc', 'add', 'dev', 'mc0', 'root', 'netem', 'delay', '10ms', 'loss', '1%')
                 run(client_ns, sys.executable, SCRIPT, '--worker', 'probe', '--address', '198.18.0.2')

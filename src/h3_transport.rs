@@ -30,10 +30,58 @@ fn protocol(error: impl std::error::Error + Send + Sync + 'static) -> Error {
     Error::Protocol(anyhow::Error::new(error))
 }
 
+// Only post-handshake transport errors are translated. A QUIC transport
+// violation, TLS alert or unknown application close stays terminal.
+fn connection_loss(reason: &quinn::ConnectionError) -> Option<Error> {
+    use quinn::ConnectionError::*;
+    match reason {
+        TimedOut => Some(Error::Timeout("QUIC connection")),
+        Reset => Some(Error::Io(std::io::ErrorKind::ConnectionReset.into())),
+        ApplicationClosed(c)
+            if c.error_code.into_inner() == 0
+                || c.error_code.into_inner() == u64::from(h3::error::Code::H3_NO_ERROR) =>
+        {
+            Some(Error::Closed)
+        }
+        ConnectionClosed(c) if u64::from(c.error_code) == 0 => Some(Error::Closed),
+        _ => None,
+    }
+}
+fn datagram_error(e: quinn::SendDatagramError) -> Error {
+    if let quinn::SendDatagramError::ConnectionLost(reason) = &e
+        && let Some(error) = connection_loss(reason)
+    {
+        return error;
+    }
+    protocol(e)
+}
+fn stream_error(e: h3::error::StreamError) -> Error {
+    use h3::error::{ConnectionError, StreamError::*};
+    use h3::quic::ConnectionErrorIncoming as Incoming;
+    if e.is_h3_no_error() {
+        return Error::Closed;
+    }
+    match &e {
+        RemoteTerminate { code, .. } if *code == h3::error::Code::H3_REQUEST_CANCELLED => {
+            Error::PeerCancelled
+        }
+        RemoteTerminate { code, .. } if *code == h3::error::Code::H3_NO_ERROR => {
+            Error::ControlClosed
+        }
+        ConnectionError(ConnectionError::Timeout | ConnectionError::Remote(Incoming::Timeout)) => {
+            Error::Timeout("HTTP/3 connection")
+        }
+        ConnectionError(ConnectionError::Remote(Incoming::Undefined(reason))) => reason
+            .downcast_ref::<quinn::ConnectionError>()
+            .and_then(connection_loss)
+            .unwrap_or_else(|| protocol(e)),
+        _ => protocol(e),
+    }
+}
 fn transport(policy: &TransportConfig) -> Arc<quinn::TransportConfig> {
     let mut config = quinn::TransportConfig::default();
     config.datagram_receive_buffer_size(Some(QUEUE_BYTES));
-    config.datagram_send_buffer_size(policy.queue.datagram_bytes());
+    config.datagram_send_buffer_size(crate::transport::DATAGRAM_QUEUE);
     if policy.congestion == Congestion::Bbr {
         config.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     }
@@ -101,7 +149,7 @@ impl Incoming {
                 .map_err(protocol)?;
             Ok(ServerConnection {
                 http,
-                datagrams: Datagrams(connection),
+                datagrams: Datagrams(connection, Default::default()),
             })
         })
         .await
@@ -239,14 +287,15 @@ impl Client {
             .build(h3_quinn::Connection::new(connection.clone()))
             .await
             .map_err(protocol)?;
-        let mut monitor = policy.quic_monitor(Datagrams(connection.clone()));
+        let datagrams = Datagrams(connection, Default::default());
+        let mut monitor = policy.quic_monitor(datagrams.clone());
         let driver = tokio::spawn(async move {
             tokio::select! { _ = driver.wait_idle() => {}, _ = monitor.run() => unreachable!() }
         });
         Ok(Self {
             endpoint,
             sender,
-            datagrams: Datagrams(connection),
+            datagrams,
             driver: Some(driver),
         })
     }
@@ -318,7 +367,7 @@ fn encode_datagram(stream: u64, context: u8, payload: &[u8]) -> Result<Bytes> {
 
 /// One receive owner per connection; dispatch by stream ID before delivering to sessions.
 #[derive(Clone)]
-pub struct Datagrams(quinn::Connection);
+pub struct Datagrams(quinn::Connection, pub(crate) Arc<crate::h3_packets::Drops>);
 impl Datagrams {
     pub(crate) fn send_buffer_space(&self) -> usize {
         self.0.datagram_send_buffer_space()
@@ -341,7 +390,12 @@ impl Datagrams {
             queued_bytes: empty_space.saturating_sub(self.0.datagram_send_buffer_space()) as u64,
             tx_bytes: stats.udp_tx.bytes,
             rx_bytes: stats.udp_rx.bytes,
-            queue: Default::default(),
+            queue: crate::transport::QueueStats {
+                h3_invalid_drops: self.1.invalid.load(std::sync::atomic::Ordering::Relaxed),
+                h3_queue_drops: self.1.queue.load(std::sync::atomic::Ordering::Relaxed),
+                h3_stale_drops: self.1.stale.load(std::sync::atomic::Ordering::Relaxed),
+                ..Default::default()
+            },
             detail: TransportDetail::H3 {
                 congestion,
                 lost_packets: path.lost_packets,
@@ -386,7 +440,7 @@ impl Datagrams {
         self.require_mtu(stream, payload.len())?;
         self.0
             .send_datagram(encode_datagram(stream, context, &payload)?)
-            .map_err(protocol)
+            .map_err(datagram_error)
     }
 
     #[cfg(any(feature = "client", feature = "server"))]
@@ -397,7 +451,7 @@ impl Datagrams {
         self.0
             .send_datagram_wait(encode_datagram(stream, 0, packet)?)
             .await
-            .map_err(protocol)
+            .map_err(datagram_error)
     }
 
     pub async fn recv(&mut self) -> Result<(u64, Bytes)> {
@@ -410,7 +464,11 @@ impl Datagrams {
     }
     pub(crate) async fn recv_context(&mut self) -> Result<(u64, u64, Bytes)> {
         loop {
-            let data = self.0.read_datagram().await.map_err(protocol)?;
+            let data = self
+                .0
+                .read_datagram()
+                .await
+                .map_err(|e| connection_loss(&e).unwrap_or_else(|| protocol(e)))?;
             let datagram = h3_datagram::datagram::Datagram::decode(data)
                 .map_err(|_| Error::Protocol(anyhow::anyhow!("invalid HTTP datagram")))?;
             let stream = datagram.stream_id().into_inner();
@@ -535,7 +593,7 @@ impl Stream {
     }
 }
 impl SendStream {
-    #[cfg(feature = "client")]
+    #[cfg(any(feature = "server", feature = "client"))]
     pub(crate) fn abort(&mut self) {
         match &mut self.0 {
             SendInner::Client(s) => s.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED),
@@ -545,14 +603,14 @@ impl SendStream {
 
     pub async fn send(&mut self, data: Bytes) -> Result<()> {
         match &mut self.0 {
-            SendInner::Client(s) => s.send_data(data).await.map_err(protocol),
-            SendInner::Server(s) => s.send_data(data).await.map_err(protocol),
+            SendInner::Client(s) => s.send_data(data).await.map_err(stream_error),
+            SendInner::Server(s) => s.send_data(data).await.map_err(stream_error),
         }
     }
     pub async fn finish(&mut self) -> Result<()> {
         match &mut self.0 {
-            SendInner::Client(s) => s.finish().await.map_err(protocol),
-            SendInner::Server(s) => s.finish().await.map_err(protocol),
+            SendInner::Client(s) => s.finish().await.map_err(stream_error),
+            SendInner::Server(s) => s.finish().await.map_err(stream_error),
         }
     }
 }
@@ -576,12 +634,12 @@ impl RecvStream {
             RecvInner::Client(s) => s.poll_recv_data(cx).map(|result| {
                 result
                     .map(|data| data.map(|mut b| b.copy_to_bytes(b.remaining())))
-                    .map_err(protocol)
+                    .map_err(stream_error)
             }),
             RecvInner::Server(s) => s.poll_recv_data(cx).map(|result| {
                 result
                     .map(|data| data.map(|mut b| b.copy_to_bytes(b.remaining())))
-                    .map_err(protocol)
+                    .map_err(stream_error)
             }),
         }
     }
@@ -594,13 +652,33 @@ impl RecvStream {
             RecvInner::Client(s) => Ok(s
                 .recv_data()
                 .await
-                .map_err(protocol)?
+                .map_err(stream_error)?
                 .map(|mut b| b.copy_to_bytes(b.remaining()))),
             RecvInner::Server(s) => Ok(s
                 .recv_data()
                 .await
-                .map_err(protocol)?
+                .map_err(stream_error)?
                 .map(|mut b| b.copy_to_bytes(b.remaining()))),
         }
+    }
+}
+
+#[cfg(test)]
+mod loss_tests {
+    use super::*;
+    #[test]
+    fn established_connection_loss_is_retryable_but_policy_and_protocol_errors_are_not() {
+        for e in [
+            quinn::ConnectionError::TimedOut,
+            quinn::ConnectionError::Reset,
+        ] {
+            let reason = datagram_error(quinn::SendDatagramError::ConnectionLost(e));
+            assert!(reason.permits_transport_fallback());
+        }
+        assert!(connection_loss(&quinn::ConnectionError::VersionMismatch).is_none());
+        assert!(!datagram_error(quinn::SendDatagramError::Disabled).permits_transport_fallback());
+        assert!(!Error::PeerCancelled.permits_transport_fallback());
+        assert!(!Error::DeviceClosed.permits_transport_fallback());
+        assert!(Error::ControlClosed.permits_transport_fallback());
     }
 }

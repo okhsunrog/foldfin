@@ -44,14 +44,16 @@ impl Probe {
         if self.pending {
             self.finish().await?;
         }
-        self.ping.send_ping(h2::Ping::opaque())?;
+        self.ping
+            .send_ping(h2::Ping::opaque())
+            .map_err(Error::established_h2)?;
         self.pending = true;
         self.finish().await
     }
     async fn finish(&mut self) -> Result<()> {
         let result = std::future::poll_fn(|cx| self.ping.poll_pong(cx)).await;
         self.pending = false;
-        result?;
+        result.map_err(Error::established_h2)?;
         Ok(())
     }
 }
@@ -154,9 +156,16 @@ impl Client {
                 tokio::select! {result=connection=>result, _=monitor.run()=>unreachable!()};
             let state = match result {
                 Ok(()) => SessionState::Closed,
-                Err(e) => SessionState::Failed {
-                    detail: e.to_string(),
-                },
+                Err(e) => {
+                    let e = Error::established_h2(e);
+                    if e.permits_transport_fallback() {
+                        SessionState::Closed
+                    } else {
+                        SessionState::Failed {
+                            detail: e.to_string(),
+                        }
+                    }
+                }
             };
             status.send_replace(state);
         });
@@ -431,36 +440,63 @@ pub struct PreparedVpn {
     output: h2::SendStream<Bytes>,
 }
 
+fn bridge_error(error: anyhow::Error) -> Error {
+    // Never retry a packet device IO error as if it came from the socket.
+    match error.downcast::<Error>() {
+        Ok(e) => e,
+        Err(error) => match error.downcast::<h2::Error>() {
+            Ok(e) => Error::established_h2(e),
+            Err(e) => Error::Protocol(e),
+        },
+    }
+}
+
+async fn driver_loss(mut state: watch::Receiver<SessionState>) -> Result<()> {
+    loop {
+        match &*state.borrow_and_update() {
+            SessionState::Running => {}
+            SessionState::Failed { .. } => {
+                return Err(Error::Protocol(anyhow::anyhow!("H2 driver failed")));
+            }
+            _ => return Err(Error::Closed),
+        }
+        state.changed().await.map_err(|_| Error::Closed)?;
+    }
+}
+
 impl PreparedVpn {
     /// Static plan supplied by provisioning. DNS and host route policy stay outside Foldfin.
     pub fn network_plan(&self) -> &vpn::Config {
         &self.config
     }
 
-    pub fn start(self, device: PacketDevice) -> VpnTunnel {
+    pub fn start(mut self, device: PacketDevice) -> VpnTunnel {
         let counters = Arc::new(Counters::default());
         let (publish, state) = watch::channel(SessionState::AwaitingConfiguration);
         let publisher = publish.clone();
         let stats = counters.clone();
+        let loss = Arc::new(std::sync::OnceLock::new());
+        let evidence = loss.clone();
         let task = tokio::spawn(async move {
-            let mut carrier = self.client.subscribe();
+            let carrier = self.client.subscribe();
             let bridge = vpn::bridge(
                 device,
                 &self.config,
                 self.input,
-                self.output,
+                &mut self.output,
                 stats,
                 Some(publish.clone()),
                 &self.client.0.policy,
             );
             let result = tokio::select! {
-                result = bridge => result.map_err(|error| match error.downcast::<h2::Error>() {
-                    Ok(e)=>Error::H2(e),
-                    Err(e)=>Error::Protocol(e)
-                }),
+                biased;
+                result = bridge => result.map_err(bridge_error),
                 result = configuration_deadline(publish.subscribe()) => result,
-                _ = async { while matches!(*carrier.borrow_and_update(), SessionState::Running) { if carrier.changed().await.is_err() { break; } } } => Err(Error::Closed),
+                result = driver_loss(carrier) => result,
             };
+            if let Err(e) = &result {
+                let _ = evidence.set(e.loss_kind());
+            }
             publish.send_replace(match &result {
                 Ok(()) => SessionState::Closed,
                 Err(e) => SessionState::Failed {
@@ -470,6 +506,7 @@ impl PreparedVpn {
             result
         });
         VpnTunnel {
+            loss,
             task: Some(task),
             publish: publisher,
             state,
@@ -497,6 +534,7 @@ pub(crate) async fn configuration_deadline(mut state: watch::Receiver<SessionSta
 }
 
 pub struct VpnTunnel {
+    pub(crate) loss: Arc<std::sync::OnceLock<crate::error::LossKind>>,
     pub(crate) publish: watch::Sender<SessionState>,
     pub(crate) task: Option<JoinHandle<Result<()>>>,
     pub(crate) state: watch::Receiver<SessionState>,
@@ -504,6 +542,10 @@ pub struct VpnTunnel {
 }
 
 impl VpnTunnel {
+    pub fn loss_kind(&self) -> Option<crate::error::LossKind> {
+        self.loss.get().copied()
+    }
+
     pub fn snapshot(&self) -> SessionState {
         self.state.borrow().clone()
     }

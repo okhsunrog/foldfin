@@ -14,6 +14,8 @@ use std::time::Duration;
 #[cfg(feature = "client")]
 use tokio::sync::{Mutex, Notify, watch};
 
+#[cfg(feature = "client")]
+pub(crate) const RETRIES_MS: [u64; 4] = [400, 600, 900, 1500];
 pub(crate) const HEADER: &str = "foldfin-datagram-probe";
 pub(crate) const CONTEXT: u8 = 2;
 pub(crate) const VALUE: &str = "2";
@@ -58,7 +60,7 @@ impl Probe {
         payload[..8].copy_from_slice(&sequence.to_be_bytes());
         let payload = Bytes::from(payload);
         let mut reply = self.reply.subscribe();
-        for millis in [400, 600, 900, 1500] {
+        for millis in RETRIES_MS {
             self.datagrams
                 .send_context(self.stream, CONTEXT, payload.clone())?;
             if let Ok(result) = tokio::time::timeout(

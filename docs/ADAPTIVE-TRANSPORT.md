@@ -67,11 +67,15 @@ H3 full-size datagram checks can independently terminate the carrier. Loss
 triggers joined teardown and a new connection using the original TUN.
 The failed protocol has lower priority for 60 seconds at that address.
 A healthy session stays on its carrier when the cooldown expires. On Linux,
-SIGHUP during an active session signals an underlay change and prompts fresh
-resolution and selection. The CLI does not subscribe to OS network events.
+SIGHUP interrupts resolution, dial, attach, watch and backoff. The client
+joins any old carrier before starting a new selection with a fresh budget.
+If an endpoint lookup fails during recovery, the client may dial the last
+successful address for that endpoint with the original TLS name. A successful
+lookup replaces the candidate list. The CLI does not subscribe to OS network events.
 After a previously successful connection, the CLI bounds consecutive recovery
-cycles and backs off up to eight seconds. A 409 from the previous static
-endpoint can be retried there while the old slot drains. It never forces an
+cycles and backs off up to eight seconds. During recovery a 409 from another address of the same logical
+endpoint can be retried within that budget while the old slot drains.
+Initial 409 and authorization failures remain terminal. It never forces an
 eviction. A fully blackholed old carrier may therefore delay recovery.
 A new tunnel does not guarantee survival of inner TCP flows.
 
@@ -111,3 +115,20 @@ nonzero exit status. Configuration failures can exit before producing JSON.
 Reports contain endpoint IPs, timings, status and byte counts. They exclude
 credentials and payload. This diagnostic does not open TUN, replace a VPN
 session or attribute failures to filtering equipment.
+
+
+## Local stress checks
+
+Run each command with the same build on a Linux host with network namespace support.
+Only the test namespaces have their links shaped or packets dropped.
+
+```sh
+uv run --no-project tests/vpn_netns.py --stress --h3
+uv run --no-project tests/vpn_netns.py --stress
+uv run --no-project tests/vpn_netns.py --stress --auto
+```
+
+These cover saturated H3 in each direction at 1 Mbit/s, a silent H2 client,
+path changes during a QUIC dial, and reconnecting after the previous static
+slot drains. The 64 KiB QUIC send limit bounds time spent behind queued
+application data. It cannot guarantee success on an arbitrarily slow link.

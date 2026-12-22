@@ -58,6 +58,26 @@ struct Queues {
 }
 
 impl Queues {
+    /// At the hard bound keep looking ahead for sparse traffic. Tail-drop
+    /// from the longest queue, never remove a flow's only outstanding packet.
+    fn make_room(&mut self, key: Key) -> bool {
+        if self.len < LIMIT {
+            return true;
+        }
+        let incoming = self.flows.get(&key).map_or(0, |f| f.packets.len());
+        if incoming >= LIMIT / 2 {
+            return false;
+        }
+        let Some(longest) = self.flows.values_mut().max_by_key(|f| f.packets.len()) else {
+            return false;
+        };
+        if longest.packets.len() <= incoming.max(1) {
+            return false;
+        }
+        longest.packets.pop_back();
+        self.len -= 1;
+        true
+    }
     fn push(&mut self, key: Key, data: &[u8], now: Instant) -> bool {
         let flow = self.flows.entry(key).or_default();
         let queue = &mut flow.packets;
@@ -137,7 +157,7 @@ impl Reader {
 impl PacketRecv for Reader {
     fn poll_recv(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
         for _ in 0..BURST {
-            if self.eof || self.queues.len >= LIMIT {
+            if self.eof || (self.queues.adaptive && self.queues.len >= LIMIT) {
                 break;
             }
             let n = match self.inner.poll_recv(cx, buf)? {
@@ -152,6 +172,12 @@ impl PacketRecv for Reader {
                 // Keep invalid and oversize handling in the common bridge.
                 return Poll::Ready(Ok(n));
             };
+            if self.queues.len >= LIMIT {
+                self.policy.record_drop();
+                if !self.queues.make_room(key) {
+                    continue;
+                }
+            }
             if !self.queues.push(key, &buf[..n], Instant::now()) {
                 self.policy.record_drop();
             }
@@ -216,6 +242,25 @@ mod tests {
         assert_eq!(q.len, FLOW_TARGET + 3);
     }
 
+    #[test]
+    fn sparse_flow_enters_a_full_queue_without_growing_or_reordering_it() {
+        let now = Instant::now();
+        let mut q = Queues::default();
+        let bulk = packet(1, 1);
+        let key = flow(&bulk).unwrap();
+        for _ in 0..LIMIT {
+            assert!(q.push(key, &bulk, now));
+        }
+        assert!(!q.make_room(key));
+        let sparse = packet(2, 42);
+        let key2 = flow(&sparse).unwrap();
+        assert!(q.make_room(key2));
+        assert!(q.push(key2, &sparse, now));
+        assert_eq!(q.len, LIMIT);
+        assert_eq!(q.pop().unwrap().bytes[27], 1);
+        assert_eq!(q.pop().unwrap().bytes[27], 42);
+        assert_eq!(q.ready.len(), 1);
+    }
     #[test]
     fn fragments_and_extension_headers_are_not_parsed_as_ports() {
         let mut p = packet(123, 1);

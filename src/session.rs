@@ -258,6 +258,10 @@ impl Session {
         self.tunnel = Some(tunnel);
         Ok(())
     }
+    /// Read before detach. The error detail is for logs and is not a diagnostic code.
+    pub fn loss_kind(&self) -> Option<crate::error::LossKind> {
+        self.tunnel.as_ref().and_then(VpnTunnel::loss_kind)
+    }
     /// Carrier evidence only. The host separately checks IP forwarding and DNS.
     pub async fn probe_carrier(&self) -> Result<()> {
         let tunnel = self.tunnel.as_ref().ok_or(Error::Closed)?;

@@ -32,10 +32,24 @@ struct Route {
     #[cfg(feature = "server")]
     echo: Option<Instant>,
 }
+#[derive(Default)]
+pub(crate) struct Drops {
+    pub invalid: AtomicU64,
+    pub queue: AtomicU64,
+    pub stale: AtomicU64,
+}
+impl Drops {
+    fn total(&self) -> u64 {
+        self.invalid.load(Ordering::Relaxed)
+            + self.queue.load(Ordering::Relaxed)
+            + self.stale.load(Ordering::Relaxed)
+    }
+}
 struct Shared {
     routes: Mutex<HashMap<u64, Route>>,
-    drops: AtomicU64,
+    drops: Arc<Drops>,
     closed: std::sync::atomic::AtomicBool,
+    terminal: std::sync::atomic::AtomicBool,
 }
 impl Shared {
     fn deliver(&self, id: u64, bytes: Bytes) {
@@ -44,7 +58,7 @@ impl Shared {
             return;
         };
         if bytes.is_empty() || bytes.len() > crate::vpn::MTU {
-            self.drops.fetch_add(1, Ordering::Relaxed);
+            self.drops.invalid.fetch_add(1, Ordering::Relaxed);
             return;
         }
         let Ok(permit) = route
@@ -52,7 +66,7 @@ impl Shared {
             .clone()
             .try_acquire_many_owned(bytes.len() as u32)
         else {
-            self.drops.fetch_add(1, Ordering::Relaxed);
+            self.drops.queue.fetch_add(1, Ordering::Relaxed);
             return;
         };
         if route
@@ -64,7 +78,7 @@ impl Shared {
             })
             .is_err()
         {
-            self.drops.fetch_add(1, Ordering::Relaxed);
+            self.drops.queue.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -89,13 +103,22 @@ impl Hub {
     pub fn new(mut datagrams: Datagrams) -> Self {
         let shared = Arc::new(Shared {
             routes: Mutex::new(HashMap::new()),
-            drops: AtomicU64::new(0),
+            drops: datagrams.1.clone(),
             closed: false.into(),
+            terminal: false.into(),
         });
         let read = shared.clone();
         let send = datagrams.clone();
         let task = tokio::spawn(async move {
-            while let Ok((id, context, bytes)) = datagrams.recv_context().await {
+            loop {
+                let (id, context, bytes) = match datagrams.recv_context().await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        read.terminal
+                            .store(!e.permits_transport_fallback(), Ordering::Release);
+                        break;
+                    }
+                };
                 if context == 0 {
                     read.deliver(id, bytes);
                     continue;
@@ -200,7 +223,7 @@ impl Hub {
         Ok(())
     }
     pub fn dropped(&self) -> u64 {
-        self.shared.drops.load(Ordering::Relaxed)
+        self.shared.drops.total()
     }
     pub async fn stop(&mut self) {
         if let Some(task) = self.task.as_mut() {
@@ -283,11 +306,17 @@ impl Receiver {
     }
     pub async fn recv(&mut self) -> Result<Bytes> {
         loop {
-            let packet = self.recv.recv().await.ok_or(Error::Closed)?;
+            let Some(packet) = self.recv.recv().await else {
+                return if self.shared.terminal.load(Ordering::Acquire) {
+                    Err(Error::Protocol(anyhow::anyhow!("datagram reader failed")))
+                } else {
+                    Err(Error::Closed)
+                };
+            };
             if packet.queued.elapsed() <= MAX_AGE {
                 return Ok(packet.bytes);
             }
-            self.shared.drops.fetch_add(1, Ordering::Relaxed);
+            self.shared.drops.stale.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -316,8 +345,9 @@ mod tests {
                     echo: None,
                 },
             )])),
-            drops: AtomicU64::new(0),
+            drops: Default::default(),
             closed: false.into(),
+            terminal: false.into(),
         });
         let mut receiver = Receiver {
             recv,
@@ -333,16 +363,21 @@ mod tests {
         .unwrap();
         shared.deliver(0, Bytes::from_static(b"new"));
         assert_eq!(receiver.recv().await.unwrap(), Bytes::from_static(b"new"));
-        assert_eq!(shared.drops.load(Ordering::Relaxed), 1);
+        assert_eq!(shared.drops.total(), 1);
+        assert_eq!(shared.drops.stale.load(Ordering::Relaxed), 1);
+        assert_eq!(shared.drops.invalid.load(Ordering::Relaxed), 0);
         assert_eq!(budget.available_permits(), QUEUE_BYTES);
         for _ in 0..1024 {
             shared.deliver(0, Bytes::from(vec![1; 1280]));
         }
         assert_eq!(budget.available_permits(), QUEUE_BYTES % 1280);
+        assert_eq!(shared.drops.total(), 1 + 1024 - (QUEUE_BYTES / 1280) as u64);
         assert_eq!(
-            shared.drops.load(Ordering::Relaxed),
-            1 + 1024 - (QUEUE_BYTES / 1280) as u64
+            shared.drops.queue.load(Ordering::Relaxed),
+            1024 - (QUEUE_BYTES / 1280) as u64
         );
+        shared.deliver(0, Bytes::new());
+        assert_eq!(shared.drops.invalid.load(Ordering::Relaxed), 1);
         drop(receiver);
         assert_eq!(budget.available_permits(), QUEUE_BYTES);
         assert!(shared.routes.lock().unwrap().is_empty());

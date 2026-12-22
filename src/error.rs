@@ -16,6 +16,12 @@ pub enum Error {
     Rejected(u16),
     #[error("timed out during {0}")]
     Timeout(&'static str),
+    #[error("CONNECT-IP control stream ended")]
+    ControlClosed,
+    #[error("peer cancelled CONNECT-IP")]
+    PeerCancelled,
+    #[error("local packet device closed")]
+    DeviceClosed,
     #[error("carrier closed")]
     Closed,
     #[error("path payload capacity {available} is below required MTU {required}")]
@@ -26,7 +32,61 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Stable, non-sensitive evidence for a failed running VPN carrier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LossKind {
+    ControlClosed,
+    PeerCancelled,
+    DeviceClosed,
+    DatagramTimeout,
+    Timeout,
+    Reset,
+    Closed,
+    PathMtu,
+    Io,
+    Protocol,
+    Rejected,
+    Tls,
+    Other,
+}
+
 impl Error {
+    pub fn loss_kind(&self) -> LossKind {
+        match self {
+            Self::ControlClosed => LossKind::ControlClosed,
+            Self::PeerCancelled => LossKind::PeerCancelled,
+            Self::DeviceClosed => LossKind::DeviceClosed,
+            Self::Timeout("H3 VPN datagram probe") => LossKind::DatagramTimeout,
+            Self::Timeout(_) => LossKind::Timeout,
+            Self::Io(e) if e.kind() == std::io::ErrorKind::ConnectionReset => LossKind::Reset,
+            Self::Io(_) => LossKind::Io,
+            Self::Closed => LossKind::Closed,
+            Self::PathMtu { .. } => LossKind::PathMtu,
+            Self::Protocol(_) | Self::H2(_) => LossKind::Protocol,
+            Self::Rejected(_) => LossKind::Rejected,
+            Self::Tls(_) => LossKind::Tls,
+            _ => LossKind::Other,
+        }
+    }
+
+    /// Only used after TLS negotiation, on the established H2 stream/driver.
+    #[cfg(any(feature = "client", feature = "server"))]
+    pub(crate) fn established_h2(e: h2::Error) -> Self {
+        match e.reason() {
+            Some(h2::Reason::CANCEL) => Self::PeerCancelled,
+            Some(h2::Reason::NO_ERROR) => Self::ControlClosed,
+            _ if e
+                .get_io()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::UnexpectedEof) =>
+            {
+                Self::Closed
+            }
+            _ if e.get_io().is_some_and(Self::retryable_io) => Self::Io(e.into_io().unwrap()),
+            _ => Self::H2(e),
+        }
+    }
+
     pub(crate) fn retryable_io(error: &std::io::Error) -> bool {
         use std::io::ErrorKind::*;
         matches!(
@@ -45,7 +105,7 @@ impl Error {
     /// unclassified protocol failures never trigger another transport.
     pub fn permits_transport_fallback(&self) -> bool {
         match self {
-            Self::Timeout(_) | Self::PathMtu { .. } | Self::Closed => true,
+            Self::Timeout(_) | Self::PathMtu { .. } | Self::Closed | Self::ControlClosed => true,
             Self::Rejected(501) => true,
             Self::Unsupported("QUIC datagrams") => true,
             Self::Io(error) => Self::retryable_io(error),

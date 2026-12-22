@@ -286,15 +286,11 @@ mod runtime {
         assert_eq!(decode_tcp(&raw, 0).tx_bytes, u64::MAX);
     }
 }
+// A 1 MiB FIFO puts the full-size probe behind ~8 s of data at
+// 1 Mbit/s. Keep the existing 64 KiB budget of the adaptive profiles.
+// Neither the 1 MiB receive budget nor the congestion window changes.
 #[cfg(feature = "h3")]
-impl QueuePolicy {
-    pub(crate) fn datagram_bytes(self) -> usize {
-        match self {
-            Self::Throughput => 1024 * 1024,
-            Self::Responsive | Self::Fair | Self::Adaptive => 64 * 1024,
-        }
-    }
-}
+pub(crate) const DATAGRAM_QUEUE: usize = 64 * 1024;
 
 #[cfg(any(feature = "client", feature = "server"))]
 pub(crate) struct Pacer {
@@ -350,6 +346,34 @@ pub struct QueueStats {
     pub scheduled_packets: u64,
     pub flow_wait_us: u64,
     pub flow_drops: u64,
+    /// Local H3 ingress discards, distinct from QUIC's outbound loss estimate.
+    pub h3_invalid_drops: u64,
+    pub h3_queue_drops: u64,
+    pub h3_stale_drops: u64,
+}
+
+// Counters are independent. A concurrent sample may straddle a submission,
+// but no packet has to take the observer's lock.
+#[cfg(any(feature = "client", feature = "server"))]
+#[derive(Default)]
+struct QueueCounters {
+    submissions: AtomicU64,
+    wait: AtomicU64,
+    longest: AtomicU64,
+    scheduled: AtomicU64,
+    flow_wait: AtomicU64,
+    drops: AtomicU64,
+}
+#[cfg(any(feature = "client", feature = "server"))]
+impl QueueCounters {
+    fn sample(&self, q: &mut QueueStats) {
+        q.submissions = self.submissions.load(Ordering::Relaxed);
+        q.submission_wait_us = self.wait.load(Ordering::Relaxed);
+        q.max_submission_wait_us = self.longest.load(Ordering::Relaxed);
+        q.scheduled_packets = self.scheduled.load(Ordering::Relaxed);
+        q.flow_wait_us = self.flow_wait.load(Ordering::Relaxed);
+        q.flow_drops = self.drops.load(Ordering::Relaxed);
+    }
 }
 
 #[cfg(any(feature = "client", feature = "server"))]
@@ -357,7 +381,7 @@ pub struct QueueStats {
 pub(crate) struct PacketPolicy {
     pub queue: QueuePolicy,
     pub vpn_rate_mbps: Option<NonZeroU32>,
-    stats: Option<Arc<std::sync::Mutex<QueueStats>>>,
+    stats: Option<Arc<QueueCounters>>,
     dynamic: Option<Arc<AtomicU64>>,
 }
 
@@ -375,9 +399,7 @@ impl PacketPolicy {
         let sink = policy.on_sample.take();
         let adaptive = policy.queue == QueuePolicy::Adaptive;
         if sink.is_some() || adaptive {
-            let stats = sink
-                .as_ref()
-                .map(|_| Arc::new(std::sync::Mutex::new(QueueStats::default())));
+            let stats = sink.as_ref().map(|_| Arc::new(QueueCounters::default()));
             result.stats = stats.clone();
             let fixed = policy
                 .vpn_rate_mbps
@@ -409,7 +431,7 @@ impl PacketPolicy {
                     pacing = Some(next);
                 }
                 if let (Some(sink), Some(stats)) = (&sink, &stats) {
-                    sample.queue = *stats.lock().unwrap();
+                    stats.sample(&mut sample.queue);
                     sample.queue.pacing_kbps = pacing;
                     sink(sample);
                 }
@@ -426,24 +448,53 @@ impl PacketPolicy {
         self.stats.as_ref().map(|_| std::time::Instant::now())
     }
     pub(crate) fn submitted(&self, started: Option<std::time::Instant>) {
-        if let (Some(stats), Some(started)) = (&self.stats, started) {
-            let us = started.elapsed().as_micros() as u64;
-            let mut stats = stats.lock().unwrap();
-            stats.submissions += 1;
-            stats.submission_wait_us += us;
-            stats.max_submission_wait_us = stats.max_submission_wait_us.max(us);
+        if let Some(stats) = &self.stats {
+            stats.submissions.fetch_add(1, Ordering::Relaxed);
+            if let Some(start) = started {
+                let us = start.elapsed().as_micros() as u64;
+                if us != 0 {
+                    stats.wait.fetch_add(us, Ordering::Relaxed);
+                    stats.longest.fetch_max(us, Ordering::Relaxed);
+                }
+            }
         }
+    }
+    /// H3 submits one datagram per packet. A ready send did not wait. Only
+    /// read the clock when a pacer or QUIC queue actually suspended the task.
+    #[cfg(feature = "h3")]
+    pub(crate) async fn submit_datagram(
+        &self,
+        send: impl Future<Output = crate::error::Result<bool>>,
+    ) -> crate::error::Result<bool> {
+        if self.stats.is_none() {
+            return send.await;
+        }
+        let mut send = std::pin::pin!(send);
+        let mut waited = None;
+        let submitted = std::future::poll_fn(|cx| {
+            let progress = send.as_mut().poll(cx);
+            if progress.is_pending() && waited.is_none() {
+                waited = Some(std::time::Instant::now());
+            }
+            progress
+        })
+        .await?;
+        if submitted {
+            self.submitted(waited);
+        }
+        Ok(submitted)
     }
     pub(crate) fn record_drop(&self) {
         if let Some(stats) = &self.stats {
-            stats.lock().unwrap().flow_drops += 1;
+            stats.drops.fetch_add(1, Ordering::Relaxed);
         }
     }
     pub(crate) fn record_flow_wait(&self, wait: std::time::Duration) {
         if let Some(stats) = &self.stats {
-            let mut stats = stats.lock().unwrap();
-            stats.scheduled_packets += 1;
-            stats.flow_wait_us += wait.as_micros() as u64;
+            stats.scheduled.fetch_add(1, Ordering::Relaxed);
+            stats
+                .flow_wait
+                .fetch_add(wait.as_micros() as u64, Ordering::Relaxed);
         }
     }
 }
@@ -474,6 +525,43 @@ mod tests {
         assert!(start.elapsed().is_zero());
     }
 
+    #[cfg(feature = "h3")]
+    #[tokio::test]
+    async fn immediate_datagrams_do_not_accumulate_wait_or_count_rejections() {
+        let mut c = TransportConfig {
+            on_sample: Some(Arc::new(|_| {})),
+            ..Default::default()
+        };
+        let p = PacketPolicy::new(&mut c);
+        assert!(p.submit_datagram(async { Ok(true) }).await.unwrap());
+        assert!(!p.submit_datagram(async { Ok(false) }).await.unwrap());
+        assert!(
+            p.submit_datagram(async { Err(crate::error::Error::Closed) })
+                .await
+                .is_err()
+        );
+        let mut s = QueueStats::default();
+        p.stats.as_ref().unwrap().sample(&mut s);
+        assert_eq!(s.submissions, 1);
+        assert_eq!(s.submission_wait_us, 0);
+        p.submit_datagram(async {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            Ok(true)
+        })
+        .await
+        .unwrap();
+        p.stats.as_ref().unwrap().sample(&mut s);
+        assert_eq!(s.submissions, 2);
+        assert!(s.submission_wait_us > 0);
+        assert_eq!(s.max_submission_wait_us, s.submission_wait_us);
+    }
+    #[cfg(all(feature = "h3", feature = "client"))]
+    #[test]
+    fn saturated_probe_has_room_in_its_deadline() {
+        // Both sender and echo have a full FIFO at 1 Mbit/s, plus a 400ms RTT.
+        let queued_ms = (DATAGRAM_QUEUE + crate::vpn::H3_MTU) * 2 * 8 / 1000;
+        assert!(queued_ms + 400 < crate::h3_probe::RETRIES_MS.iter().sum::<u64>() as usize);
+    }
     #[test]
     fn monitors_are_per_connection_and_opt_in() {
         let mut config = TransportConfig::default();
@@ -484,10 +572,13 @@ mod tests {
         one.record_drop();
         one.record_flow_wait(Duration::from_micros(123));
         one.submitted(one.start());
-        let first = *one.stats.unwrap().lock().unwrap();
+        let mut first = QueueStats::default();
+        one.stats.unwrap().sample(&mut first);
         assert_eq!(first.flow_wait_us, 123);
         assert_eq!(first.submissions, 1);
         assert_eq!(first.flow_drops, 1);
-        assert_eq!(two.stats.unwrap().lock().unwrap().flow_drops, 0);
+        let mut second = QueueStats::default();
+        two.stats.unwrap().sample(&mut second);
+        assert_eq!(second.flow_drops, 0);
     }
 }

@@ -273,3 +273,24 @@ use `FOLDFIN_TOKEN`. The `client`/`server` binary wrappers remain available.
 Cloud-forge uses the `foldfin` role, service user, systemd units, vault keys and
 `generated_configs/foldfin/` exports. The owned static TUN is `ffvpn0`.
 Renaming deployment preserves credentials, pinned certificates and service UID/GID.
+
+
+## Established carrier termination
+
+Read `Session::loss_kind()` after `Event::CarrierLost` and before detaching
+to get optional typed evidence. The same field is available on `VpnTunnel`.
+A complete CONNECT-IP control EOF, a network reset and an established H2
+unexpected transport EOF allow Auto recovery. An incomplete capsule, an
+explicit peer cancellation, a local device closure and authentication or
+certificate errors are terminal. The server emits stream cancellation when
+access is revoked or a lease is replaced. A legacy server may instead send
+a plain EOF. A client cannot infer a revocation from that EOF. Every new
+CONNECT-IP request goes through the original authorization checks.
+
+The H2 server starts PING checks after VPN admission. Checks wait 15 seconds
+between probes and time out after 20 seconds. Aborting the connection joins
+its request tasks and frees the static slot. `Server::accept_retries()` counts
+transient TCP accept failures. Temporary resource pressure adds a cancellable
+250 ms delay. H2 TX counts payload after a complete batch has been submitted
+to the HTTP/2 stream. H3 TX counts payload accepted by the local QUIC sender.
+Neither counter confirms delivery to the far end.

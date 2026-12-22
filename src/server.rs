@@ -40,6 +40,7 @@ struct Inner {
     connections: Arc<Semaphore>,
     flows: Arc<Semaphore>,
     counters: Arc<Counters>,
+    accept_errors: std::sync::atomic::AtomicU64,
     receive_budget: crate::h2_window::ReceiveBudget,
     sessions: crate::admission::Registry,
     #[cfg(feature = "h3")]
@@ -50,6 +51,69 @@ struct Inner {
 pub struct Server {
     inner: Arc<Inner>,
     transport: crate::transport::TransportConfig,
+}
+
+#[derive(Default)]
+struct Activity {
+    authorized: tokio::sync::Notify,
+    vpn: tokio::sync::Notify,
+}
+
+// The accept loop continues driving the H2 connection while this future waits.
+// No timer or PING for an unauthenticated, probe-only or proxy connection.
+async fn check_peer(mut ping: h2::PingPong, activity: &Activity) -> Result<()> {
+    use std::time::Duration;
+    activity.vpn.notified().await;
+    loop {
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        timeout(Duration::from_secs(20), ping.ping(h2::Ping::opaque())).await??;
+    }
+}
+
+fn accept_delay(e: &std::io::Error) -> Option<std::time::Duration> {
+    use std::{io::ErrorKind::*, time::Duration};
+    match e.kind() {
+        Interrupted | ConnectionAborted | ConnectionReset | WouldBlock => Some(Duration::ZERO),
+        OutOfMemory => Some(Duration::from_millis(250)),
+        _ => match e.raw_os_error() {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Some(libc::ENFILE | libc::EMFILE | libc::ENOBUFS | libc::ENOMEM) => {
+                Some(Duration::from_millis(250))
+            }
+            #[cfg(windows)]
+            Some(10024 | 10055) => Some(Duration::from_millis(250)),
+            _ => None,
+        },
+    }
+}
+
+async fn accept_retry<T, F, Fut>(
+    mut accept: F,
+    errors: &std::sync::atomic::AtomicU64,
+) -> std::io::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = std::io::Result<T>>,
+{
+    loop {
+        match accept().await {
+            Ok(item) => return Ok(item),
+            Err(e) => {
+                let Some(delay) = accept_delay(&e) else {
+                    return Err(e);
+                };
+                let n = errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::warn!(count=n,kind=?e.kind(),"transient TCP accept failure");
+                }
+                if delay.is_zero() {
+                    tokio::task::yield_now().await;
+                } else {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+    }
 }
 
 impl Server {
@@ -100,6 +164,7 @@ impl Server {
                 connections: Arc::new(Semaphore::new(crate::h2_window::CONNECTIONS)),
                 flows: Arc::new(Semaphore::new(256)),
                 counters: Arc::new(Counters::default()),
+                accept_errors: Default::default(),
                 receive_budget: crate::h2_window::ReceiveBudget::new(),
                 sessions: crate::admission::Registry::default(),
             }),
@@ -110,6 +175,13 @@ impl Server {
     pub fn with_transport_config(mut self, policy: crate::transport::TransportConfig) -> Self {
         self.transport = policy;
         self
+    }
+
+    /// Transient TCP listener errors since server creation.
+    pub fn accept_retries(&self) -> u64 {
+        self.inner
+            .accept_errors
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// IP payload stats aggregated over VPN sessions. Proxy traffic is not included yet.
@@ -128,13 +200,16 @@ impl Server {
         let (cancel, cancellation) = watch::channel(false);
         tokio::pin!(shutdown);
         tracing::info!("listening on {}", listener.local_addr()?);
+        let next = || listener.accept();
+        let mut incoming = std::pin::pin!(accept_retry(next, &self.inner.accept_errors));
         let result = loop {
             tokio::select! {
                 _ = &mut shutdown => break Ok(()),
                 result = tasks.join_next(), if !tasks.is_empty() => {
                     if let Some(Err(e)) = result { tracing::warn!(%e, "server connection task failed"); }
                 }
-                accepted = listener.accept() => {
+                accepted = &mut incoming => {
+                    incoming.set(accept_retry(next, &self.inner.accept_errors));
                     let (tcp, _) = match accepted { Ok(tcp) => tcp, Err(e) => break Err(e.into()) };
                     let Ok(permit) = self.inner.connections.clone().try_acquire_owned() else { continue; };
                     let server = self.clone();
@@ -184,20 +259,26 @@ impl Server {
             result = setup => result?,
             _ = cancellation.changed() => return Ok(()),
         };
-        let authorized = Arc::new(tokio::sync::Notify::new());
+        let activity = Arc::new(Activity::default());
+        let liveness = check_peer(
+            connection.ping_pong().expect("first server PING handle"),
+            &activity,
+        );
+        tokio::pin!(liveness);
         let budget = &self.inner.receive_budget;
         let sampling = monitor.run();
         tokio::pin!(sampling);
-        let mut upgrade = std::pin::pin!(budget.upgrade(0, &authorized));
+        let mut upgrade = std::pin::pin!(budget.upgrade(0, &activity.authorized));
         let mut tasks = JoinSet::new();
         let result = loop {
             let request = tokio::select! {
                 _ = cancellation.changed() => break Ok(()),
                 _ = &mut sampling => unreachable!(),
+                result = &mut liveness => break result,
                 (permit, window) = &mut upgrade => {
                     credit.push(permit);
                     connection.set_target_window_size(window);
-                    upgrade.set(budget.upgrade(credit.len(), &authorized));
+                    upgrade.set(budget.upgrade(credit.len(), &activity.authorized));
                     continue;
                 }
                 request = connection.accept() => request,
@@ -219,7 +300,7 @@ impl Server {
                 continue;
             };
             let inner = self.inner.clone();
-            let authorized = authorized.clone();
+            let authorized = activity.clone();
             let policy = outbound.clone();
             tasks.spawn(async move {
                 let _permit = permit;
@@ -250,7 +331,7 @@ async fn serve_authorized(
     authorizer: Arc<dyn Authorizer>,
     counters: Arc<crate::stats::Counters>,
     sessions: crate::admission::Registry,
-    authorized: Arc<tokio::sync::Notify>,
+    authorized: Arc<Activity>,
     policy: crate::transport::PacketPolicy,
 ) -> Result<()> {
     let protocol = req
@@ -297,8 +378,17 @@ async fn serve_authorized(
     if std::future::poll_fn(|cx| std::task::Poll::Ready(reply.poll_reset(cx).is_ready())).await {
         return Ok(());
     }
-    authorized.notify_one();
-    serve_granted(req, reply, grant, counters, sessions, policy).await
+    authorized.authorized.notify_one();
+    serve_granted(
+        req,
+        reply,
+        grant,
+        counters,
+        sessions,
+        policy,
+        &authorized.vpn,
+    )
+    .await
 }
 
 async fn serve_granted(
@@ -308,6 +398,7 @@ async fn serve_granted(
     counters: Arc<crate::stats::Counters>,
     sessions: crate::admission::Registry,
     policy: crate::transport::PacketPolicy,
+    active: &tokio::sync::Notify,
 ) -> Result<()> {
     if req.extensions().get::<h2::ext::Protocol>().is_some() {
         let Some(config) = grant.vpn.clone() else {
@@ -363,7 +454,8 @@ async fn serve_granted(
             });
         }
         let (_slot, _owner) = (slot, owner);
-        let output = reply.send_response(
+        active.notify_one();
+        let mut output = reply.send_response(
             Response::builder()
                 .status(200)
                 .header("capsule-protocol", "?1")
@@ -372,8 +464,19 @@ async fn serve_granted(
         )?;
         return tokio::select! {
             biased;
-            _ = grant.cancelled() => Ok(()),
-            result = crate::vpn::bridge(tun, &config.policy, req.into_body(), output, counters, None, &policy) => result,
+            _ = grant.cancelled() => { output.send_reset(h2::Reason::CANCEL); Ok(()) },
+            result = crate::vpn::bridge(tun, &config.policy, req.into_body(), &mut output, counters, None, &policy) => {
+                // Close a completed policy-independent stream with a clean EOF.
+                // Dropping an unfinished H2 sender would imply cancellation.
+                if let Err(e) = &result {
+                    if matches!(e.downcast_ref::<crate::error::Error>(), Some(crate::error::Error::DeviceClosed)) {
+                        let _ = output.send_data(Bytes::new(), true);
+                    } else {
+                        output.send_reset(h2::Reason::PROTOCOL_ERROR);
+                    }
+                }
+                result
+            },
         };
     }
     if !grant.proxy {
@@ -599,10 +702,17 @@ impl Server {
                 response = response.header(crate::h3_probe::HEADER, crate::h3_probe::VALUE);
             }
             stream.respond(response.body(())?).await?;
+            let (mut output, input) = stream.split();
             return tokio::select! {
                 biased;
-                _ = grant.cancelled() => Ok(()),
-                result = crate::vpn::bridge_h3(device, &config.policy, stream, channel, self.inner.counters.clone(), None, &policy) => result,
+                _ = grant.cancelled() => { output.abort(); Ok(()) },
+                result = crate::vpn::bridge_h3(device, &config.policy, (&mut output, input), channel, self.inner.counters.clone(), None, &policy) => {
+                    if let Err(e) = &result && !matches!(e.downcast_ref::<crate::error::Error>(),
+                        Some(crate::error::Error::DeviceClosed | crate::error::Error::PathMtu{..})) {
+                        output.abort();
+                    }
+                    result
+                },
             };
         }
         if !grant.proxy {
@@ -689,7 +799,7 @@ mod admission_tests {
                 access,
                 Arc::new(Counters::default()),
                 crate::admission::Registry::default(),
-                Arc::new(tokio::sync::Notify::new()),
+                Arc::new(Activity::default()),
                 Default::default(),
             );
             tokio::pin!(serve);
@@ -721,5 +831,61 @@ mod admission_tests {
         driver.abort();
         let _ = driver.await;
         server.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use std::{
+        io,
+        sync::atomic::{AtomicU64, Ordering},
+        time::Duration,
+    };
+    #[tokio::test(start_paused = true)]
+    async fn accept_retries_transient_errors_and_stops_on_permanent_errors() {
+        let count = AtomicU64::new(0);
+        let start = tokio::time::Instant::now();
+        let mut attempts = vec![
+            Err(io::Error::from(io::ErrorKind::ConnectionAborted)),
+            Err(io::Error::from(io::ErrorKind::Interrupted)),
+            Err(io::Error::from(io::ErrorKind::OutOfMemory)),
+            Ok(5),
+            Err(io::Error::from(io::ErrorKind::InvalidInput)),
+        ]
+        .into_iter();
+        let mut accept = || std::future::ready(attempts.next().unwrap());
+        assert_eq!(accept_retry(&mut accept, &count).await.unwrap(), 5);
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+        assert!(start.elapsed() >= Duration::from_millis(250));
+        assert_eq!(
+            accept_retry(accept, &count).await.unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            accept_delay(&io::Error::from_raw_os_error(libc::EMFILE)),
+            Some(Duration::from_millis(250))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blackholed_h2_peer_is_retired_only_after_vpn_activation() {
+        let (client, server) = tokio::io::duplex(8192);
+        let (c, s) = tokio::join!(h2::client::handshake(client), h2::server::handshake(server));
+        let (_send, _peer) = c.unwrap();
+        let mut conn = s.unwrap();
+        let activity = Activity::default();
+        let watch = check_peer(conn.ping_pong().unwrap(), &activity);
+        tokio::pin!(watch);
+        assert!(timeout(Duration::from_secs(90), &mut watch).await.is_err());
+        activity.vpn.notify_one();
+        let start = tokio::time::Instant::now();
+        tokio::select! {
+            r=&mut watch=>assert!(r.unwrap_err().is::<tokio::time::error::Elapsed>()),
+            _=conn.accept()=>panic!("idle connection unexpectedly closed"),
+        }
+        assert!(start.elapsed() >= Duration::from_secs(35));
+        assert!(start.elapsed() < Duration::from_secs(40));
     }
 }

@@ -43,6 +43,13 @@ impl Fixture {
     }
 
     async fn new_with_transport(vpn: Option<VpnConfig>, h3: bool) -> Self {
+        Self::with_lease(vpn, h3, None).await
+    }
+    async fn with_lease(
+        vpn: Option<VpnConfig>,
+        h3: bool,
+        lease: Option<foldfin::authorization::AccessLease>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let key = dir.path().join("key.pem");
         let cert = dir.path().join("cert.pem");
@@ -81,13 +88,48 @@ impl Fixture {
             .with_single_cert(certs, key)
             .unwrap();
         tls.alpn_protocols = vec![b"h2".to_vec()];
-        let server = Server::new(ServerConfig {
-            tls: Arc::new(tls),
-            credential: Credential::bearer(TOKEN).unwrap(),
-            allow_private: true,
-            vpn,
-        })
-        .unwrap();
+        let server = if let Some(lease) = lease {
+            use foldfin::authorization::{AccessGrant, AccessRequest, Authorizer};
+            struct Grant(AccessGrant);
+            impl Authorizer for Grant {
+                fn authorize(
+                    &self,
+                    r: AccessRequest,
+                ) -> std::pin::Pin<
+                    Box<
+                        dyn Future<Output = foldfin::error::Result<Option<AccessGrant>>>
+                            + Send
+                            + '_,
+                    >,
+                > {
+                    Box::pin(async move {
+                        assert_eq!(r.authorization(), format!("Bearer {TOKEN}").as_bytes());
+                        Ok(Some(self.0.clone()))
+                    })
+                }
+            }
+            Server::with_authorizer(
+                Arc::new(tls),
+                Arc::new(Grant(AccessGrant {
+                    peer: None,
+                    vpn,
+                    lease,
+                    session: None,
+                    allow_private: false,
+                    proxy: false,
+                    vpn_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+                })),
+            )
+            .unwrap()
+        } else {
+            Server::new(ServerConfig {
+                tls: Arc::new(tls),
+                credential: Credential::bearer(TOKEN).unwrap(),
+                allow_private: true,
+                vpn,
+            })
+            .unwrap()
+        };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel();
@@ -1428,4 +1470,180 @@ async fn auto_does_not_ignore_tls_or_authorization_failures() {
     assert_eq!(session.reconnects(), 0);
     session.stop().await.unwrap();
     fixture.stop().await;
+}
+
+/// Exercise the real Auto cooldown after established CONNECT-IP EOF. Only
+/// the packet devices are simulated. Each leg has its own local TLS listener.
+#[cfg(feature = "h3")]
+#[tokio::test]
+async fn auto_recovers_h3_h2_h3_after_eof_on_the_same_device() {
+    use foldfin::{
+        auto::{Auto, Protocol},
+        error::LossKind,
+        session::{Carrier, Event, Session},
+    };
+    let drops = Arc::new(AtomicUsize::new(0));
+    let (local, tx, mut rx) = device(drops.clone());
+    let mut session = Session::new(config("198.18.0.1", "198.18.0.2"), local).unwrap();
+    let mut policy = Auto::default();
+    let mut events = session.subscribe();
+    for (i, kind) in [Protocol::H3, Protocol::H2, Protocol::H3]
+        .into_iter()
+        .enumerate()
+    {
+        let (remote, inject, mut packets) = device(Arc::new(AtomicUsize::new(0)));
+        let f = Fixture::new_with_transport(
+            Some(VpnConfig {
+                policy: config("198.18.0.2", "198.18.0.1"),
+                device: Arc::new(Factory(Mutex::new(Some(remote)))),
+            }),
+            kind == Protocol::H3,
+        )
+        .await;
+        let c: Carrier = if kind == Protocol::H3 {
+            foldfin::h3_client::Client::connect_over(
+                ClientConfig {
+                    authority: "localhost:8443".into(),
+                    server_name: "localhost".into(),
+                    credential: Credential::bearer(TOKEN).unwrap(),
+                    additional_ca_pem: Some(f.certificate.clone()),
+                },
+                std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+                f.address,
+            )
+            .await
+            .unwrap()
+            .into()
+        } else {
+            f.client().await.into()
+        };
+        if i == 0 {
+            session.recover(c).await.unwrap();
+            timeout(
+                Duration::from_secs(3),
+                events.wait_for(|e| matches!(e, Event::Running)),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        } else {
+            let selected = policy
+                .attach(&mut session, |requested| {
+                    assert_eq!(requested, kind, "the failed carrier must be on cooldown");
+                    std::future::ready(Ok(c.clone()))
+                })
+                .await
+                .unwrap();
+            assert_eq!(selected, kind);
+        }
+        let msg = packet([198, 18, 0, 1], [198, 18, 0, 2]);
+        tx.send(msg.clone()).unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(3), packets.recv())
+                .await
+                .unwrap(),
+            Some(msg)
+        );
+        let answer = packet([198, 18, 0, 2], [198, 18, 0, 1]);
+        inject.send(answer.clone()).unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(3), rx.recv()).await.unwrap(),
+            Some(answer)
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(session.reconnects(), i as u64);
+        drop(inject);
+        timeout(
+            Duration::from_secs(3),
+            events.wait_for(|e| matches!(e, Event::CarrierLost { .. })),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            session.loss_kind(),
+            Some(LossKind::ControlClosed),
+            "{:?}",
+            session.snapshot()
+        );
+        timeout(Duration::from_secs(4), policy.watch(&mut session, kind))
+            .await
+            .unwrap()
+            .unwrap();
+        f.stop().await;
+    }
+    session.stop().await.unwrap();
+    assert_eq!(drops.load(Ordering::SeqCst), 2);
+}
+
+#[cfg(feature = "h3")]
+#[tokio::test]
+async fn lease_cancellation_does_not_retry_either_carrier() {
+    use foldfin::{
+        authorization::{AccessLease, LeaseState},
+        auto::{Auto, Protocol},
+        error::{Error, LossKind},
+        session::{Carrier, Event, Session},
+    };
+    for kind in [Protocol::H2, Protocol::H3] {
+        let (revoke, lease) = AccessLease::new(None);
+        let (remote, _server_tx, _server_rx) = device(Arc::new(AtomicUsize::new(0)));
+        let f = Fixture::with_lease(
+            Some(VpnConfig {
+                policy: config("198.18.0.2", "198.18.0.1"),
+                device: Arc::new(Factory(Mutex::new(Some(remote)))),
+            }),
+            kind == Protocol::H3,
+            Some(lease),
+        )
+        .await;
+        let (local, _tx, _rx) = device(Arc::new(AtomicUsize::new(0)));
+        let mut session = Session::new(config("198.18.0.1", "198.18.0.2"), local).unwrap();
+        let mut events = session.subscribe();
+        let carrier: Carrier = if kind == Protocol::H3 {
+            foldfin::h3_client::Client::connect_over(
+                ClientConfig {
+                    authority: "localhost:8443".into(),
+                    server_name: "localhost".into(),
+                    credential: Credential::bearer(TOKEN).unwrap(),
+                    additional_ca_pem: Some(f.certificate.clone()),
+                },
+                std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+                f.address,
+            )
+            .await
+            .unwrap()
+            .into()
+        } else {
+            f.client().await.into()
+        };
+        session.recover(carrier).await.unwrap();
+        timeout(
+            Duration::from_secs(3),
+            events.wait_for(|e| matches!(e, Event::Running)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        revoke.send_replace(LeaseState::Revoked);
+        timeout(
+            Duration::from_secs(3),
+            events.wait_for(|e| matches!(e, Event::CarrierLost { .. })),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            session.loss_kind(),
+            Some(LossKind::PeerCancelled),
+            "{kind:?} {:?}",
+            session.snapshot()
+        );
+        assert!(matches!(
+            Auto::default().watch(&mut session, kind).await,
+            Err(Error::PeerCancelled)
+        ));
+        session.stop().await.unwrap();
+        f.stop().await;
+    }
 }

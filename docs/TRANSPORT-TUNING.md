@@ -13,7 +13,7 @@ do not change authentication, capsule negotiation or the packet format.
 | Option | Behavior |
 | --- | --- |
 | `--quic-cc cubic` or `--quic-cc bbr` | Select a Quinn controller for H3. Requires the h3 feature and `client --transport h3` or `server --h3`. BBR is experimental. |
-| `--queue throughput` | Retain 64 outbound H2 batches, the h2 crate's send buffer and Quinn's 1 MiB datagram send queue. |
+| `--queue throughput` | Retain 64 outbound H2 batches and the h2 crate's send buffer. Bound the QUIC datagram send queue to 64 KiB. |
 | `--queue responsive` | Four H2 batches, a 64 KiB H2 send buffer target, 64 KiB TCP_NOTSENT_LOWAT on Linux and a 64 KiB QUIC datagram send queue. |
 | `--queue fair` | Use the smaller transport buffers, one H2 batch and a bounded per-flow scheduler on CONNECT-IP. TCP proxy streams only get the buffer settings. |
 | `--queue adaptive` | [Feedback-based VPN pacing](ADAPTIVE-TRANSPORT.md) with fair scheduling. The optional rate sets a ceiling. |
@@ -39,8 +39,10 @@ Fragments, IPv6 extension chains and other protocols use a coarser grouping
 by addresses and outer IP protocol. Packets within each group retain FIFO
 order. The bridge still enforces address policy, MTU and negotiated routes.
 A flow with at least 128 packets and a head packet at least 60 ms old can lose
-one new arrival per 100 ms to signal congestion. When the aggregate queue is
-full, device reads pause. This policy adds memory and CPU work and can drop UDP
+one new arrival per 100 ms to signal congestion. At the hard limit Fair continues its bounded look-ahead. It sheds a
+tail packet from the longest competing backlog for a smaller flow, or
+drops the arrival if there is no suitable victim. Adaptive retains
+backpressure at its aggregate limit. This policy adds memory and CPU work and can drop UDP
 as well as TCP. It does not remove H2 head-of-line blocking.
 
 ## Library
@@ -85,10 +87,16 @@ produce no sample. Raw path statistics contain no peer addresses or user data.
 
 `queue` contains cumulative totals for the connection. Divide
 `submission_wait_us` by `submissions` for mean time from H2 batch enqueue
-or H3 packet submission through local transport acceptance, including pacing.
+through local transport acceptance, including pacing. On H3 the time
+starts at the first suspension of the pacer or datagram sender. An immediate
+submission adds zero wait and requires no timer reads for this measurement.
 `max_submission_wait_us` records the largest such interval. Divide
 `flow_wait_us` by `scheduled_packets` for mean residence in the fair scheduler.
 Skip zero denominators. `flow_drops` counts congestion signals at that scheduler.
+Local H3 receive counters distinguish invalid input (`h3_invalid_drops`),
+byte or channel limits (`h3_queue_drops`) and excessive queue residence
+(`h3_stale_drops`). They are independent of outbound QUIC loss. Each counter
+is read independently, so a sample can straddle a concurrent submission.
 These times exclude subsequent kernel queues, network transit and acknowledgments.
 `Session::reconnects()` counts confirmed replacement carriers and excludes the
 first successful attachment, failed attempts and same-carrier reconfiguration.

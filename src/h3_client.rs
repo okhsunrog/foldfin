@@ -176,12 +176,15 @@ impl PreparedVpn {
         let stats = counters.clone();
         let (publish, state) = watch::channel(SessionState::AwaitingConfiguration);
         let status = publish.clone();
+        let loss = Arc::new(std::sync::OnceLock::new());
+        let evidence = loss.clone();
         let task = tokio::spawn(async move {
             let _client = self.client;
+            let (mut output, input) = self.stream.split();
             let bridge = vpn::bridge_h3(
                 device,
                 &self.config,
-                self.stream,
+                (&mut output, input),
                 self.packets,
                 stats,
                 Some(status.clone()),
@@ -197,6 +200,9 @@ impl PreparedVpn {
                     }
                 } => result,
             };
+            if let Err(e) = &result {
+                let _ = evidence.set(e.loss_kind());
+            }
             status.send_replace(match &result {
                 Ok(()) => SessionState::Closed,
                 Err(error) => SessionState::Failed {
@@ -206,6 +212,7 @@ impl PreparedVpn {
             result
         });
         VpnTunnel {
+            loss,
             publish,
             task: Some(task),
             state,

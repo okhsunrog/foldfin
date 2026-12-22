@@ -28,8 +28,23 @@ impl Protocol {
     }
 }
 
+/// Timing and outcome only. The observer must not block the connection task.
+#[derive(Clone, Copy, Debug)]
+pub enum Observation {
+    Candidates {
+        h2: Option<Duration>,
+        h3: Option<Duration>,
+        preferred: Option<Protocol>,
+    },
+    ConnectIp {
+        protocol: Protocol,
+        elapsed: Duration,
+        success: bool,
+    },
+}
 #[derive(Default)]
 pub struct Auto {
+    observer: Option<std::sync::Arc<dyn Fn(Observation) + Send + Sync>>,
     avoid: Option<(Protocol, Instant)>,
 }
 
@@ -70,6 +85,26 @@ async fn candidate<F: Future<Output = Result<Carrier>>>(
 }
 
 impl Auto {
+    pub fn observe(&mut self, sink: impl Fn(Observation) + Send + Sync + 'static) {
+        self.observer = Some(std::sync::Arc::new(sink));
+    }
+    async fn attach_observed(
+        &self,
+        session: &mut Session,
+        carrier: Carrier,
+        protocol: Protocol,
+    ) -> Result<()> {
+        let started = Instant::now();
+        let result = attach_one(session, carrier).await;
+        if let Some(f) = &self.observer {
+            f(Observation::ConnectIp {
+                protocol,
+                elapsed: started.elapsed(),
+                success: result.is_ok(),
+            });
+        }
+        result
+    }
     /// Reset per-path history when the host changes the underlying network.
     pub fn reset(&mut self) {
         self.avoid = None;
@@ -101,7 +136,7 @@ impl Auto {
         }
         let warm = self.preferred();
         let (first, carrier, standby) = self.candidates(&mut dial).await?;
-        let result = attach_one(session, carrier).await;
+        let result = self.attach_observed(session, carrier, first).await;
         if let Err(error) = &result
             && error.permits_transport_fallback()
         {
@@ -116,7 +151,7 @@ impl Auto {
                 None => None,
             };
             if let Some(other) = other {
-                attach_one(session, other).await?;
+                self.attach_observed(session, other, first.other()).await?;
                 return Ok(first.other());
             }
         } else if let Some(other) = standby {
@@ -148,6 +183,13 @@ impl Auto {
         F: Future<Output = Result<Carrier>>,
     {
         let choices = if let Some(preferred) = self.preferred() {
+            if let Some(f) = &self.observer {
+                f(Observation::Candidates {
+                    h2: None,
+                    h3: None,
+                    preferred: Some(preferred),
+                });
+            }
             match candidate(preferred, dial(preferred)).await {
                 Ok((c, _)) => (preferred, c, None),
                 Err(e) if e.permits_transport_fallback() => {
@@ -163,6 +205,13 @@ impl Auto {
                 candidate(Protocol::H2, dial(Protocol::H2)),
                 candidate(Protocol::H3, dial(Protocol::H3))
             );
+            if let Some(f) = &self.observer {
+                f(Observation::Candidates {
+                    h2: tcp.as_ref().ok().map(|x| x.1),
+                    h3: udp.as_ref().ok().map(|x| x.1),
+                    preferred: None,
+                });
+            }
             match (tcp, udp) {
                 (Ok((tcp, t)), Ok((udp, u))) => {
                     tracing::debug!(

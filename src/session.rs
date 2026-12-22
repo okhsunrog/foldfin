@@ -166,6 +166,11 @@ impl Session {
             .load(Ordering::Relaxed)
             .saturating_sub(1)
     }
+    pub fn payload_reader(&self) -> Option<crate::stats::PayloadReader> {
+        self.tunnel
+            .as_ref()
+            .map(|t| crate::stats::PayloadReader(t.counters.clone()))
+    }
     pub fn stats(&self) -> TrafficStats {
         let current = self.tunnel.as_ref().map(VpnTunnel::stats);
         TrafficStats {

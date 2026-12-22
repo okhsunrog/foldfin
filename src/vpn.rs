@@ -417,6 +417,7 @@ fn encode_packets(
     let mut start = 0;
     let mut used = 0;
     let mut payload = 0;
+    let mut packets = 0;
     let state = state.lock().unwrap();
     // Serialization already happened at collection. Compact in place only
     // if a route or address was withdrawn while data waited for H2 credit.
@@ -428,13 +429,14 @@ fn encode_packets(
             if start != used {
                 batch.wire.copy_within(start..end, used);
             }
+            packets += 1;
             payload += end - offset;
             used += end - start;
         }
         start = end;
     }
     batch.wire.truncate(used);
-    counters.tx(payload);
+    counters.tx_batch(payload, packets);
     Bytes::from(batch.wire)
 }
 

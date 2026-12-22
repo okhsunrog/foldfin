@@ -120,7 +120,10 @@ mod runtime {
 
         #[cfg(any(feature = "client", feature = "server"))]
         pub(crate) fn tcp_monitor(&self, tcp: &TcpStream) -> Monitor {
-            #[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))]
+            #[cfg(any(
+                target_os = "android",
+                all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+            ))]
             if let Some(callback) = self.on_sample.clone() {
                 use std::os::fd::AsFd;
                 match tcp.as_fd().try_clone_to_owned() {
@@ -156,7 +159,10 @@ mod runtime {
     impl Monitor {
         #[cfg(any(
             feature = "h3",
-            all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+            any(
+                target_os = "android",
+                all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+            )
         ))]
         fn new(
             policy: QueuePolicy,
@@ -196,46 +202,88 @@ mod runtime {
         }
     }
 
-    #[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))]
+    #[cfg(any(
+        target_os = "android",
+        all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+    ))]
     #[cfg(any(feature = "client", feature = "server"))]
     fn tcp_info(fd: &std::os::fd::OwnedFd, connection: u64) -> Option<TransportStats> {
         use std::os::fd::AsRawFd;
-        // SAFETY: tcp_info is a plain C integer record. Zero the unused tail
-        // and check the returned length before accessing optional kernel fields.
-        let mut t: libc::tcp_info = unsafe { std::mem::zeroed() };
-        let mut len = size_of_val(&t) as libc::socklen_t;
+        // Bionic does not expose tcp_info in Rust libc. Linux UAPI appends
+        // fields to the same native-endian prefix on both Android ABIs.
+        let mut info = [0u8; 208];
+        let mut len = info.len() as libc::socklen_t;
+        // SAFETY: the kernel receives a writable array of exactly len bytes.
         let rc = unsafe {
             libc::getsockopt(
                 fd.as_raw_fd(),
                 libc::IPPROTO_TCP,
                 libc::TCP_INFO,
-                (&mut t as *mut libc::tcp_info).cast(),
+                info.as_mut_ptr().cast(),
                 &mut len,
             )
         };
-        if rc != 0
-            || (len as usize)
-                < std::mem::offset_of!(libc::tcp_info, tcpi_bytes_sent) + size_of::<u64>()
-        {
+        if rc != 0 || (len as usize) < info.len() {
             return None;
         }
-        Some(TransportStats {
+        Some(decode_tcp(&info, connection))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(feature = "client", feature = "server"))]
+    fn decode_tcp(info: &[u8; 208], connection: u64) -> TransportStats {
+        let word = |i: usize| u32::from_ne_bytes(info[i..i + 4].try_into().unwrap());
+        let wide = |i: usize| u64::from_ne_bytes(info[i..i + 8].try_into().unwrap());
+        TransportStats {
             connection,
-            rtt_us: t.tcpi_rtt.into(),
-            min_rtt_us: t.tcpi_min_rtt.into(),
-            cwnd_bytes: u64::from(t.tcpi_snd_cwnd) * u64::from(t.tcpi_snd_mss),
-            path_mtu: t.tcpi_pmtu,
-            queued_bytes: t.tcpi_notsent_bytes.into(),
-            tx_bytes: t.tcpi_bytes_sent,
-            rx_bytes: t.tcpi_bytes_received,
+            rtt_us: word(68).into(),
+            min_rtt_us: word(148).into(),
+            cwnd_bytes: u64::from(word(80)) * u64::from(word(16)),
+            path_mtu: word(60),
+            queued_bytes: word(144).into(),
+            tx_bytes: wide(200),
+            rx_bytes: wide(128),
             queue: QueueStats::default(),
             detail: TransportDetail::H2 {
-                acked_bytes: t.tcpi_bytes_acked,
-                rtt_var_us: t.tcpi_rttvar,
-                retransmissions: t.tcpi_total_retrans,
-                unacked_segments: t.tcpi_unacked,
+                acked_bytes: wide(120),
+                rtt_var_us: word(72),
+                retransmissions: word(100),
+                unacked_segments: word(24),
             },
-        })
+        }
+    }
+
+    #[cfg(all(
+        test,
+        target_os = "linux",
+        any(target_env = "gnu", target_env = "musl"),
+        any(feature = "client", feature = "server")
+    ))]
+    #[test]
+    fn android_tcp_layout_matches_linux_uapi() {
+        use libc::tcp_info as Info;
+        use std::mem::offset_of;
+        let offsets = [
+            offset_of!(Info, tcpi_snd_mss),
+            offset_of!(Info, tcpi_unacked),
+            offset_of!(Info, tcpi_pmtu),
+            offset_of!(Info, tcpi_rtt),
+            offset_of!(Info, tcpi_rttvar),
+            offset_of!(Info, tcpi_snd_cwnd),
+            offset_of!(Info, tcpi_total_retrans),
+            offset_of!(Info, tcpi_bytes_acked),
+            offset_of!(Info, tcpi_bytes_received),
+            offset_of!(Info, tcpi_notsent_bytes),
+            offset_of!(Info, tcpi_min_rtt),
+            offset_of!(Info, tcpi_bytes_sent),
+        ];
+        assert_eq!(
+            offsets,
+            [16, 24, 60, 68, 72, 80, 100, 120, 128, 144, 148, 200]
+        );
+        let mut raw = [0; 208];
+        raw[200..].copy_from_slice(&u64::MAX.to_ne_bytes());
+        assert_eq!(decode_tcp(&raw, 0).tx_bytes, u64::MAX);
     }
 }
 #[cfg(feature = "h3")]

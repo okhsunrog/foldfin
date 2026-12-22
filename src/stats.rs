@@ -26,6 +26,9 @@ use std::{
 };
 #[cfg(any(feature = "client", feature = "server"))]
 pub(crate) struct Counters {
+    tx_packets: AtomicU64,
+    rx_packets: AtomicU64,
+    first_rx: AtomicU64,
     tx: AtomicU64,
     rx: AtomicU64,
     started: Instant,
@@ -37,6 +40,9 @@ pub(crate) struct Counters {
 impl Default for Counters {
     fn default() -> Self {
         Self {
+            tx_packets: AtomicU64::default(),
+            rx_packets: AtomicU64::default(),
+            first_rx: AtomicU64::default(),
             tx: AtomicU64::new(0),
             rx: AtomicU64::new(0),
             started: Instant::now(),
@@ -48,10 +54,28 @@ impl Default for Counters {
 }
 #[cfg(any(feature = "client", feature = "server"))]
 impl Counters {
+    #[cfg(any(feature = "client", feature = "h3", test))]
     pub(crate) fn tx(&self, n: usize) {
+        self.tx_batch(n, 1)
+    }
+    pub(crate) fn tx_batch(&self, n: usize, packets: u64) {
+        if n > 0 {
+            self.tx_packets.fetch_add(packets, Ordering::Relaxed);
+        }
         self.record(&self.tx, &self.last_tx, n);
     }
     pub(crate) fn rx(&self, n: usize) {
+        if n > 0 {
+            self.rx_packets.fetch_add(1, Ordering::Relaxed);
+            if self.first_rx.load(Ordering::Relaxed) == 0 {
+                let _ = self.first_rx.compare_exchange(
+                    0,
+                    self.started.elapsed().as_micros() as u64 + 1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+            }
+        }
         self.record(&self.rx, &self.last_rx, n);
     }
     fn record(&self, bytes: &AtomicU64, last: &AtomicU64, n: usize) {
@@ -103,4 +127,45 @@ mod tests {
         counters.rx(3);
         assert!(counters.snapshot().since_last_rx_payload.is_some());
     }
+}
+
+/// Read-only counters for one CONNECT-IP carrier. Handles never retain
+/// the socket or packet device. A new carrier starts from zero.
+#[cfg(feature = "client")]
+#[derive(Clone)]
+pub struct PayloadReader(pub(crate) std::sync::Arc<Counters>);
+#[cfg(feature = "client")]
+impl PayloadReader {
+    pub fn snapshot(&self) -> TrafficStats {
+        self.0.snapshot()
+    }
+    pub fn packets(&self) -> (u64, u64) {
+        (
+            self.0.tx_packets.load(Ordering::Relaxed),
+            self.0.rx_packets.load(Ordering::Relaxed),
+        )
+    }
+    pub fn first_rx_after(&self) -> Option<Duration> {
+        self.0
+            .first_rx
+            .load(Ordering::Relaxed)
+            .checked_sub(1)
+            .map(Duration::from_micros)
+    }
+}
+
+#[cfg(all(feature = "client", test))]
+#[test]
+fn reader_counts_batches_and_retains_first_receive() {
+    let reader = PayloadReader(Default::default());
+    reader.0.tx_batch(1800, 3);
+    assert_eq!(reader.first_rx_after(), None);
+    reader.0.rx(0);
+    assert_eq!(reader.packets(), (3, 0));
+    reader.0.rx(38);
+    let first = reader.first_rx_after().unwrap();
+    reader.0.rx(42);
+    assert_eq!(reader.first_rx_after(), Some(first));
+    assert_eq!(reader.packets(), (3, 2));
+    assert_eq!(reader.snapshot().rx_bytes, 80);
 }

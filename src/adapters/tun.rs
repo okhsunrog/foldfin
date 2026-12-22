@@ -40,7 +40,7 @@ pub fn check_mtu(name: &str, maximum: usize) -> io::Result<usize> {
     }
     // SAFETY: SIOCGIFMTU writes the MTU member on success, with a live socket and ifreq.
     let mtu = unsafe {
-        if libc::ioctl(socket.as_raw_fd(), libc::SIOCGIFMTU, &mut req) < 0 {
+        if libc::ioctl(socket.as_raw_fd(), libc::SIOCGIFMTU as _, &mut req) < 0 {
             return Err(io::Error::last_os_error());
         }
         req.ifr_ifru.ifru_mtu as usize
@@ -179,4 +179,16 @@ fn tun_backpressure_is_capability_gated() {
     assert_eq!(tun_flags(0) as i32, base);
     assert_eq!(tun_flags(0x7173) as i32, base);
     assert_eq!(tun_flags(0x71f3) as i32, base | IFF_BACKPRESSURE);
+}
+
+#[cfg(all(target_os = "linux", test))]
+#[test]
+fn reads_interface_mtu_and_rejects_a_lower_limit() {
+    let mtu = check_mtu("lo", usize::MAX).unwrap();
+    assert!(mtu > 0);
+    assert_eq!(check_mtu("lo", mtu).unwrap(), mtu);
+    assert_eq!(
+        check_mtu("lo", mtu - 1).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
 }
